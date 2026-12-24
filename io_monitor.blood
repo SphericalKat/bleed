@@ -415,14 +415,16 @@ priv fn group_exceeds_alert(
 
 priv fn format_alert_gb(gb: f64) -> str {
     let safe: f64 = if std.f64.is_finite(gb) && gb > 0.0 { gb } else { DEFAULT_ALERT_GB_PER_DAY }
-    let tenths: u64 = (safe * 10.0 + 0.5).to_u64()
-    let whole: u64 = tenths / 10u64
-    let frac: u64 = tenths % 10u64
-    if frac == 0u64 {
-        "${whole}"
-    } else {
-        "${whole}.${frac}"
+    if safe >= 1.0 && safe < 1_000_000_000_000_000.0 {
+        let tenths: u64 = (safe * 10.0 + 0.5).to_u64()
+        let whole: u64 = tenths / 10u64
+        let frac: u64 = tenths % 10u64
+        if frac == 0u64 {
+            return "${whole}"
+        }
+        return "${whole}.${frac}"
     }
+    std.text.show(safe)
 }
 
 priv fn normalize_alert(alert_gb_per_day: f64) -> f64 {

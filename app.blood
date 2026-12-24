@@ -1,13 +1,82 @@
 namespace bleed
 
 priv const TREEMAP_MAX_CELLS: u64 = 512u64
-priv const TREEMAP_DEFAULT_W: f32 = 820.0
-priv const TREEMAP_DEFAULT_H: f32 = 540.0
+priv const TREEMAP_DEFAULT_W: f32 = 836.0
+priv const TREEMAP_DEFAULT_H: f32 = 616.0
 priv const SIDEBAR_TOP_ITEMS: u64 = 12u64
 priv const MAX_VISIBLE_GROUPS: u64 = 60u64
 priv const MAX_VISIBLE_PROCS: u64 = 32u64
 priv const MIN_ALERT_GB: f64 = 1.0
 priv const MAX_ALERT_GB: f64 = 200.0
+priv const HAIRLINE: f32 = 0.5
+priv const SIDEBAR_W: f32 = 300.0
+priv const COL_RATE: f32 = 96.0
+priv const COL_SESSION: f32 = 88.0
+priv const COL_TODAY: f32 = 88.0
+priv const COL_TOTAL: f32 = 96.0
+priv const COL_STATUS: f32 = 96.0
+
+priv struct Tok {
+    surface: ui.Color
+    subtle: ui.Color
+    well: ui.Color
+    tag: ui.Color
+    gutter: ui.Color
+    control: ui.Color
+    control_hover: ui.Color
+    control_rim: ui.Color
+    rule: ui.Color
+    edge: ui.Color
+    hover: ui.Color
+    pressed: ui.Color
+    selected: ui.Color
+    ink: ui.Color
+    muted: ui.Color
+    faint: ui.Color
+    danger_fg: ui.Color
+    danger_bg: ui.Color
+    success_fg: ui.Color
+}
+
+priv fn tok() -> Tok {
+    Tok {
+        surface: ui.Color.from_rgb(0x161616u32, 1.0)
+        subtle: ui.Color.from_rgb(0x1b1b1bu32, 1.0)
+        well: ui.Color.from_rgb(0x202020u32, 1.0)
+        tag: ui.Color.from_rgb(0x262626u32, 1.0)
+        gutter: ui.Color.from_rgb(0x111111u32, 1.0)
+        control: ui.Color.from_rgb(0xffffffu32, 0.059)
+        control_hover: ui.Color.from_rgb(0xffffffu32, 0.12)
+        control_rim: ui.Color.from_rgb(0xffffffu32, 0.20)
+        rule: ui.Color.from_rgb(0xffffffu32, 0.07)
+        edge: ui.Color.from_rgb(0xffffffu32, 0.078)
+        hover: ui.Color.from_rgb(0xffffffu32, 0.059)
+        pressed: ui.Color.from_rgb(0xffffffu32, 0.10)
+        selected: ui.Color.from_rgb(0x5c5c5cu32, 0.22)
+        ink: ui.Color.from_rgb(0xfafafau32, 1.0)
+        muted: ui.Color.from_rgb(0xb4b4b0u32, 1.0)
+        faint: ui.Color.from_rgb(0x8e8e8au32, 1.0)
+        danger_fg: ui.Color.from_rgb(0xf17471u32, 1.0)
+        danger_bg: ui.Color.from_rgb(0x2c1716u32, 1.0)
+        success_fg: ui.Color.from_rgb(0x57c27au32, 1.0)
+    }
+}
+
+/// Fits the treemap canvas to the viewport: 344 pt of horizontal chrome and 144 pt of vertical
+/// chrome surround the canvas at any window size.
+priv fn canvas_size(vw: f32, vh: f32) -> (f32, f32) {
+    let cw: f32 = std.f32.max(120.0, std.f32.floor(vw - 344.0))
+    let ch: f32 = std.f32.max(120.0, std.f32.floor(vh - 144.0))
+    (cw, ch)
+}
+
+priv fn ink_style(mut v: ui.View<AppMsg>, pt: f32, face: u8, color: ui.Color, align: ui.TextAlign) -> ui.StyleId {
+    v.style(ui.Style {
+        font: ui.Font.aligned(pt, face, align)
+        color: .Some(color)
+        text_trim: ui.TextTrim.Cap
+    })
+}
 
 @derive(Eq, Show, Copy)
 pub enum ActiveTab {
@@ -83,14 +152,15 @@ pub fn AppState.new(
 }
 
 pub fn draw_app(s: AppState, mut v: ui.View<AppMsg>) {
-    let theme: ui.Theme = ui.Theme.dark()
+    let t: Tok = tok()
+    let app_st = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.zero() })
     v.col(
         "app",
         ui.Box {
             w: .Fill,
             h: .Fill,
-            gap: 8.0,
-            style: v.style(ui.Style { bg: .Some(theme.bg), pad: ui.Insets.all(12.0) }),
+            gap: 0.0,
+            style: app_st,
         },
         |mut v| {
             v.key(.Char { ch: 113u32 }, ui.Mods {}, .Quit)
@@ -103,10 +173,10 @@ pub fn draw_app(s: AppState, mut v: ui.View<AppMsg>) {
             if s.tab is .Writes {
                 v.key(.Char { ch: 114u32 }, ui.Mods {}, .RefreshWrites)
             }
-            draw_top_bar(s, mut v, theme)
+            draw_top_bar(s, mut v, t)
             match s.tab {
-                .Storage => draw_storage_tab(s, mut v, theme),
-                .Writes => draw_writes_tab(s, mut v, theme),
+                .Storage => draw_storage_tab(s, mut v, t),
+                .Writes => draw_writes_tab(s, mut v, t),
             }
         },
     )
@@ -122,25 +192,29 @@ pub fn step_app(
         .DrillNode(id) => drill_node(mut s, id),
         .NavigateUp => navigate_up(mut s),
         .HoverTreemap { x, y, w, h } => {
-            ensure_treemap_size(mut s, w, h)
-            s.hovered_node = hit_test(s.cells.view_of(), x, y)
+            if treemap_bounds_ok(w, h) {
+                ensure_treemap_size(mut s, w, h)
+                s.hovered_node = hit_test(s.cells.view_of(), x, y)
+            }
         },
         .ClickTreemap { x, y, w, h } => {
-            ensure_treemap_size(mut s, w, h)
-            match hit_test(s.cells.view_of(), x, y) {
-                .Some(id) => {
-                    match s.tree.node_view(id) {
-                        .Some(node) => {
-                            if node.is_dir && node.child_count > 0u64 {
-                                drill_node(mut s, id)
-                            } else {
-                                s.selected_node = .Some(id)
-                            }
-                        },
-                        .None => (),
-                    }
-                },
-                .None => (),
+            if treemap_bounds_ok(w, h) {
+                ensure_treemap_size(mut s, w, h)
+                match hit_test(s.cells.view_of(), x, y) {
+                    .Some(id) => {
+                        match s.tree.node_view(id) {
+                            .Some(node) => {
+                                if node.is_dir && node.child_count > 0u64 {
+                                    drill_node(mut s, id)
+                                } else {
+                                    s.selected_node = .Some(id)
+                                }
+                            },
+                            .None => (),
+                        }
+                    },
+                    .None => (),
+                }
             }
         },
         .LeaveTreemap => s.hovered_node = .None,
@@ -214,114 +288,214 @@ pub fn run_desktop_window(
     ui.run("Bleed", 1180.0, 760.0, move state, draw_app, step_app)
 }
 
-priv fn draw_top_bar(s: AppState, mut v: ui.View<AppMsg>, theme: ui.Theme) {
+priv fn draw_top_bar(s: AppState, mut v: ui.View<AppMsg>, t: Tok) {
+    let title_st = ink_style(mut v, 13.0, ui.FACE_SEMIBOLD, t.ink, .Left)
+    let path_st = ink_style(mut v, 13.0, ui.FACE_REGULAR, t.muted, .Left)
+    let root_clip_st = v.style(ui.Style { clip_children: true })
+    let tab_sel_st = v.style(ui.Style {
+        font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center)
+        text_trim: ui.TextTrim.Cap
+        color: .Some(t.ink)
+        bg: .Some(t.selected)
+        hover_bg: .Some(t.hover)
+        pressed_bg: .Some(t.pressed)
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 0.0)
+    })
+    let tab_idle_st = v.style(ui.Style {
+        font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center)
+        text_trim: ui.TextTrim.Cap
+        color: .Some(t.muted)
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(t.hover)
+        pressed_bg: .Some(t.pressed)
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 0.0)
+    })
+    let bar_st = v.style(ui.Style { bg: .Some(t.surface) })
     v.row(
         "top_bar",
-        ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween },
+        ui.Box {
+            w: .Fill
+            h: .Fixed { pt: 48.0 }
+            gap: 12.0
+            align: .Center
+            justify: .SpaceBetween
+            pad: ui.Insets.xy(16.0, 0.0)
+            style: bar_st
+        },
         |mut v| {
+            v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 48.0 - HAIRLINE, 4096.0, HAIRLINE), fill: t.rule })
             v.row(
                 "brand",
-                ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center },
+                ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center },
                 |mut v| {
-                    v.text("title", "Bleed", v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_BOLD), color: .Some(theme.text) }))
-                    v.text("root_info", "${s.summary.root_path}  ${format_bytes(s.summary.total_bytes)}", v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(theme.muted) }))
+                    v.text_box("title", "Bleed", .Hug, .Fixed { pt: 18.0 }, title_st)
+                    v.col(
+                        "root_info",
+                        ui.Box { w: .Fill, h: .Hug, style: root_clip_st },
+                        |mut v| {
+                            v.text_box("root_path", s.summary.root_path, .Fill, .Fixed { pt: 18.0 }, path_st)
+                        },
+                    )
                 },
             )
             v.row(
                 "actions",
-                ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center },
+                ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center },
                 |mut v| {
                     if s.report.alert_count > 0u64 {
-                        ui.kit.badge(mut v, "alert_badge", "${s.report.alert_count} above threshold", .Danger, .Dark)
+                        let tag_st = v.style(ui.Style {
+                            bg: .Some(t.danger_bg)
+                            radius: 4.0
+                            pad: ui.Insets.xy(6.0, 0.0)
+                        })
+                        let tag_text_st = ink_style(mut v, 12.0, ui.FACE_MEDIUM, t.danger_fg, .Center)
+                        v.row(
+                            "alert_tag",
+                            ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, align: .Center, style: tag_st },
+                            |mut v| {
+                                v.text_box("alert_label", "${s.report.alert_count} above threshold", .Hug, .Fixed { pt: 16.0 }, tag_text_st)
+                            },
+                        )
                     }
-                    let storage_bg: ui.Color = if s.tab is .Storage {
-                        theme.accent.with_alpha(0.30)
-                    } else {
-                        theme.surface
-                    }
-                    let writes_bg: ui.Color = if s.tab is .Writes {
-                        theme.accent.with_alpha(0.30)
-                    } else {
-                        theme.surface
-                    }
-                    v.button_styled(
-                        "tab_storage",
-                        "Storage",
-                        v.style(ui.Style { bg: .Some(storage_bg), radius: 6.0, pad: ui.Insets.xy(12.0, 6.0), color: .Some(theme.text) }),
-                        .SwitchTab(.Storage),
-                    )
-                    v.button_styled(
-                        "tab_writes",
-                        "SSD Writes",
-                        v.style(ui.Style { bg: .Some(writes_bg), radius: 6.0, pad: ui.Insets.xy(12.0, 6.0), color: .Some(theme.text) }),
-                        .SwitchTab(.Writes),
-                    )
+                    let storage_st: ui.StyleId = if s.tab is .Storage { tab_sel_st } else { tab_idle_st }
+                    let writes_st: ui.StyleId = if s.tab is .Writes { tab_sel_st } else { tab_idle_st }
+                    v.button_box("tab_storage", "Storage", .Hug, .Fixed { pt: 26.0 }, storage_st, .SwitchTab(.Storage))
+                    v.button_box("tab_writes", "SSD Writes", .Hug, .Fixed { pt: 26.0 }, writes_st, .SwitchTab(.Writes))
                 },
             )
         },
     )
 }
 
-priv fn draw_storage_tab(s: AppState, mut v: ui.View<AppMsg>, theme: ui.Theme) {
-    let muted_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(theme.muted) })
+priv fn draw_storage_tab(s: AppState, mut v: ui.View<AppMsg>, t: Tok) {
+    let vw: f32 = v.width()
+    let vh: f32 = v.height()
+    let (cw, ch) = canvas_size(vw, vh)
+    let resized: bool = std.f32.abs(s.treemap_w - cw) > 0.5 || std.f32.abs(s.treemap_h - ch) > 0.5
+    let local_cells: Vec<TreemapCell> = if resized {
+        layout_treemap(
+            s.tree,
+            s.current_root_id,
+            TreemapRect { x: 0.0, y: 0.0, w: cw, h: ch },
+            TREEMAP_MAX_CELLS,
+        )
+    } else {
+        Vec.new()
+    }
     let current_bytes: u64 = match s.tree.node_view(s.current_root_id) {
         .Some(node) => node.bytes,
         .None => 0u64,
     }
     let trail: Vec<BreadcrumbItem> = breadcrumb_path(s.tree, s.current_root_id)
+    let up_st = v.style(ui.Style {
+        font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center)
+        text_trim: ui.TextTrim.Cap
+        color: .Some(t.muted)
+        hover_bg: .Some(t.hover)
+        pressed_bg: .Some(t.pressed)
+        radius: 4.0
+    })
+    let up_idle_st = ink_style(mut v, 13.0, ui.FACE_REGULAR, t.faint, .Center)
+    let sep_st = ink_style(mut v, 13.0, ui.FACE_REGULAR, t.faint, .Center)
+    let size_st = ink_style(mut v, 13.0, ui.FACE_MEDIUM, t.ink, .Right)
     v.col(
         "storage_tab",
-        ui.Box { w: .Fill, h: .Fill, gap: 8.0 },
+        ui.Box { w: .Fill, h: .Fill, gap: 0.0 },
         |mut v| {
             v.row(
                 "crumbs",
-                ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center },
+                ui.Box {
+                    w: .Fill
+                    h: .Fixed { pt: 40.0 }
+                    gap: 4.0
+                    align: .Center
+                    pad: ui.Insets.xy(16.0, 0.0)
+                },
                 |mut v| {
                     if s.current_root_id != s.tree.root_id {
-                        v.button("up", "Up", .NavigateUp)
+                        v.button_box("up", "Up", .Fixed { pt: 28.0 }, .Fixed { pt: 24.0 }, up_st, .NavigateUp)
                     } else {
-                        v.text("up_idle", "Up", muted_st)
+                        v.text_box("up_idle", "Up", .Fixed { pt: 28.0 }, .Fixed { pt: 24.0 }, up_idle_st)
                     }
                     v.row(
                         "crumb_list",
                         ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center },
                         |mut v| {
-                            for i in 0..trail.len() {
+                            let n: u64 = trail.len()
+                            let start: u64 = if n > 4u64 { n - 4u64 } else { 0u64 }
+                            if n > 4u64 {
+                                v.col_at("ellipsis", 0u64, ui.Box { w: .Hug, h: .Hug }, |mut v| {
+                                    v.text_box("ellipsis_text", "…", .Hug, .Fixed { pt: 24.0 }, sep_st)
+                                })
+                                v.col_at("sep", 0u64, ui.Box { w: .Hug, h: .Hug }, |mut v| {
+                                    v.text_box("sep_text", "/", .Hug, .Fixed { pt: 24.0 }, sep_st)
+                                })
+                            }
+                            for i in start..n {
                                 let crumb = trail[i]
-                                v.col_ix(i, ui.Box { w: .Hug, h: .Hug }, |mut v| {
-                                    v.button("crumb", crumb.name, .DrillNode(crumb.node_id))
+                                if i > start {
+                                    v.col_at("sep", i, ui.Box { w: .Hug, h: .Hug }, |mut v| {
+                                        v.text_box("sep_text", "/", .Hug, .Fixed { pt: 24.0 }, sep_st)
+                                    })
+                                }
+                                let is_last: bool = i + 1u64 == n
+                                let face: u8 = if is_last { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }
+                                let fg: ui.Color = if is_last { t.ink } else { t.muted }
+                                let crumb_st = v.style(ui.Style {
+                                    font: ui.Font.aligned(13.0, face, .Center)
+                                    text_trim: ui.TextTrim.Cap
+                                    color: .Some(fg)
+                                    hover_bg: .Some(t.hover)
+                                    pressed_bg: .Some(t.pressed)
+                                    radius: 4.0
+                                    pad: ui.Insets.xy(6.0, 0.0)
+                                })
+                                v.col_at("crumb", i, ui.Box { w: .Hug, h: .Hug }, |mut v| {
+                                    v.button_box("crumb_button", crumb.name, .Hug, .Fixed { pt: 24.0 }, crumb_st, .DrillNode(crumb.node_id))
                                 })
                             }
                         },
                     )
-                    v.text("current_size", format_bytes(current_bytes), v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(theme.text) }))
-                    v.text("nav_hint", "Click a folder to open it. Press Backspace to go up.", muted_st)
+                    v.space()
+                    v.text_box("current_size", format_bytes(current_bytes), .Hug, .Fixed { pt: 18.0 }, size_st)
                 },
             )
             v.row(
                 "storage_body",
-                ui.Box { w: .Fill, h: .Fill, gap: 12.0 },
+                ui.Box {
+                    w: .Fill
+                    h: .Fill
+                    gap: 12.0
+                    pad: ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom: 16.0 }
+                },
                 |mut v| {
                     v.col(
                         "treemap_pane",
                         ui.Box { w: .Fill, h: .Fill, gap: 8.0 },
                         |mut v| {
-                            v.col(
+                            let canvas_st = v.style(ui.Style {
+                                bg: .Some(t.gutter)
+                                radius: 8.0
+                                clip_children: true
+                            })
+                            v.stack(
                                 "treemap_canvas",
-                                ui.Box {
-                                    w: .Fill,
-                                    h: .Fill,
-                                    style: v.style(ui.Style {
-                                        bg: .Some(theme.surface),
-                                        radius: 8.0,
-                                        border_w: 1.0,
-                                        border: .Some(theme.border),
-                                        clip_children: true,
-                                    }),
-                                },
+                                ui.Box { w: .Fixed { pt: cw }, h: .Fixed { pt: ch }, style: canvas_st },
                                 |mut v| {
-                                    let tris: Vec<ui.engine.TriInst> = build_treemap_tris(s.cells.view_of(), s.hovered_node, 1.0)
-                                    v.tris(tris.view_of())
+                                    let cells: [TreemapCell] = if resized { local_cells.view_of() } else { s.cells.view_of() }
+                                    let highlighted: Option<u64> = match s.hovered_node {
+                                        .Some(_id) => s.hovered_node,
+                                        .None => s.selected_node,
+                                    }
+                                    v.col("mesh", ui.Box.fill(), |mut v| {
+                                        let tris: Vec<ui.engine.TriInst> = build_treemap_tris(cells, highlighted, 2.0)
+                                        v.tris(tris.view_of())
+                                    })
+                                    v.col("labels", ui.Box.fill(), |mut v| {
+                                        draw_treemap_labels(s.tree, cells, mut v, t)
+                                    })
                                 },
                             )
                             v.on_input(|move e| {
@@ -337,17 +511,17 @@ priv fn draw_storage_tab(s: AppState, mut v: ui.View<AppMsg>, theme: ui.Theme) {
                                     _ => .Pass,
                                 }
                             })
-                            draw_readout(s, mut v, theme, current_bytes)
+                            draw_readout(s, mut v, t, current_bytes)
                         },
                     )
-                    draw_sidebar(s, mut v, theme)
+                    draw_sidebar(s, mut v, t)
                 },
             )
         },
     )
 }
 
-priv fn draw_readout(s: AppState, mut v: ui.View<AppMsg>, theme: ui.Theme, current_bytes: u64) {
+priv fn draw_readout(s: AppState, mut v: ui.View<AppMsg>, t: Tok, current_bytes: u64) {
     let target_id: u64 = match s.hovered_node {
         .Some(id) => id,
         .None => match s.selected_node {
@@ -355,103 +529,158 @@ priv fn draw_readout(s: AppState, mut v: ui.View<AppMsg>, theme: ui.Theme, curre
             .None => s.current_root_id,
         },
     }
+    let path_st = ink_style(mut v, 12.0, ui.FACE_REGULAR, t.muted, .Left)
+    let size_st = ink_style(mut v, 12.0, ui.FACE_MEDIUM, t.ink, .Right)
+    let pct_st = ink_style(mut v, 12.0, ui.FACE_REGULAR, t.faint, .Right)
+    let cat_st = ink_style(mut v, 12.0, ui.FACE_REGULAR, t.muted, .Left)
+    let box_st = v.style(ui.Style {
+        bg: .Some(t.subtle)
+        radius: 6.0
+        pad: ui.Insets.xy(12.0, 0.0)
+        clip_children: true
+    })
     v.row(
         "readout",
         ui.Box {
-            w: .Fill,
-            h: .Hug,
-            gap: 12.0,
-            align: .Center,
-            style: v.style(ui.Style { bg: .Some(theme.surface), radius: 6.0, pad: ui.Insets.xy(10.0, 6.0) }),
+            w: .Fill
+            h: .Fixed { pt: 32.0 }
+            gap: 12.0
+            align: .Center
+            style: box_st
         },
         |mut v| {
             match s.tree.node_view(target_id) {
                 .Some(node) => {
-                    v.text("readout_path", node.path, v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MONO), color: .Some(theme.text) }))
-                    v.text("readout_bytes", format_bytes(node.bytes), v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(theme.text) }))
-                    v.text("readout_category", node.category.label(), v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(theme.muted) }))
-                    v.text("readout_share", "${format_percent(node.bytes, current_bytes)} of current folder", v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(theme.muted) }))
+                    v.text_box("readout_path", node.path, .Fill, .Fixed { pt: 16.0 }, path_st)
+                    v.text_box("readout_bytes", format_bytes(node.bytes), .Fixed { pt: 84.0 }, .Fixed { pt: 16.0 }, size_st)
+                    v.text_box("readout_share", format_percent(node.bytes, current_bytes), .Fixed { pt: 56.0 }, .Fixed { pt: 16.0 }, pct_st)
+                    v.text_box("readout_category", node.category.label(), .Fixed { pt: 96.0 }, .Fixed { pt: 16.0 }, cat_st)
                 },
                 .None => {
-                    v.text("readout_empty", "Select a folder or file to inspect it.", v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(theme.muted) }))
+                    v.text_box("readout_empty", "Select a folder or file to inspect it.", .Fill, .Fixed { pt: 16.0 }, path_st)
                 },
             }
         },
     )
 }
 
-priv fn draw_sidebar(s: AppState, mut v: ui.View<AppMsg>, theme: ui.Theme) {
-    let heading_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(theme.text) })
-    let body_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(theme.text) })
-    let muted_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(theme.muted) })
-    let mono_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MONO), color: .Some(theme.muted) })
+priv fn draw_sidebar(s: AppState, mut v: ui.View<AppMsg>, t: Tok) {
+    let heading_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+        color: .Some(t.faint)
+        text_trim: ui.TextTrim.Cap
+        pad: ui.Insets.xy(16.0, 0.0)
+    })
+    let body_st = ink_style(mut v, 13.0, ui.FACE_REGULAR, t.ink, .Left)
+    let muted_right = ink_style(mut v, 13.0, ui.FACE_REGULAR, t.muted, .Right)
+    let faint_right = ink_style(mut v, 12.0, ui.FACE_REGULAR, t.faint, .Right)
+    let empty_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        color: .Some(t.muted)
+        text_trim: ui.TextTrim.Cap
+        pad: ui.Insets.xy(16.0, 0.0)
+    })
     let total_bytes: u64 = s.summary.total_bytes
     let items: Vec<TopItem> = s.tree.top_children(s.current_root_id, SIDEBAR_TOP_ITEMS)
+    let sidebar_st = v.style(ui.Style {
+        bg: .Some(t.subtle)
+        radius: 8.0
+        border_w: HAIRLINE
+        border: .Some(t.edge)
+        pad: ui.Insets.xy(0.0, 12.0)
+    })
     v.scroll(
         "sidebar",
         ui.Box {
-            w: .Fixed { pt: 300.0 },
-            h: .Fill,
-            gap: 6.0,
-            style: v.style(ui.Style {
-                bg: .Some(theme.surface),
-                radius: 8.0,
-                pad: ui.Insets.all(10.0),
-                border_w: 1.0,
-                border: .Some(theme.border),
-            }),
+            w: .Fixed { pt: SIDEBAR_W }
+            h: .Fill
+            gap: 0.0
+            style: sidebar_st
         },
         |mut v| {
-            v.text("categories_title", "Categories", heading_st)
-            v.col("categories_list", ui.Box { gap: 4.0 }, |mut v| {
-                for i in 0..s.summary.categories.len() {
+            v.text_box("categories_title", "Categories", .Fill, .Fixed { pt: 28.0 }, heading_st)
+            v.col("categories_list", ui.Box { w: .Fill, gap: 0.0 }, |mut v| {
+                let cat_count: u64 = s.summary.categories.len()
+                for i in 0..cat_count {
                     let cat = s.summary.categories[i]
-                    v.row_ix(
-                        i,
-                        ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center },
-                        |mut v| {
-                            v.rect(
-                                "swatch",
-                                ui.Box {
-                                    w: .Fixed { pt: 10.0 },
-                                    h: .Fixed { pt: 10.0 },
-                                    style: v.style(ui.Style { bg: .Some(category_color(cat.category)), radius: 2.0 }),
-                                },
-                            )
-                            v.text("cat_label", cat.label, body_st)
-                            v.text("cat_bytes", format_bytes(cat.bytes), mono_st)
-                            v.text("cat_pct", format_percent(cat.bytes, total_bytes), muted_st)
-                        },
-                    )
+                    if cat.bytes > 0u64 {
+                        let is_last: bool = is_last_nonzero_category(s.summary.categories.view_of(), i)
+                        let row_st = v.style(ui.Style { clip_children: true })
+                        let swatch_st = v.style(ui.Style { bg: .Some(category_color(cat.category)), radius: 2.0 })
+                        v.row_ix(
+                            i,
+                            ui.Box {
+                                w: .Fill
+                                h: .Fixed { pt: 32.0 }
+                                gap: 8.0
+                                align: .Center
+                                pad: ui.Insets.xy(16.0, 0.0)
+                                style: row_st
+                            },
+                            |mut v| {
+                                if !is_last {
+                                    v.paint_rect(ui.PaintRect {
+                                        at: ui.Rect.new(16.0, 32.0 - HAIRLINE, SIDEBAR_W - 32.0, HAIRLINE)
+                                        fill: t.rule
+                                    })
+                                }
+                                v.rect(
+                                    "swatch",
+                                    ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: swatch_st },
+                                )
+                                v.text_box("cat_label", cat.label, .Fill, .Fixed { pt: 18.0 }, body_st)
+                                v.text_box("cat_bytes", format_bytes(cat.bytes), .Fixed { pt: 76.0 }, .Fixed { pt: 18.0 }, muted_right)
+                                v.text_box("cat_pct", format_percent(cat.bytes, total_bytes), .Fixed { pt: 48.0 }, .Fixed { pt: 18.0 }, faint_right)
+                            },
+                        )
+                    }
                 }
             })
-            v.text("largest_title", "Largest in folder", heading_st)
+            v.spacer("largest_gap", .Fill, .Fixed { pt: 16.0 })
+            v.text_box("largest_title", "Largest in folder", .Fill, .Fixed { pt: 28.0 }, heading_st)
             if items.len() == 0u64 {
-                v.text("largest_empty", "No items in this folder.", muted_st)
+                v.text_box("largest_empty", "No items in this folder.", .Fill, .Fixed { pt: 28.0 }, empty_st)
             }
-            v.col("largest_list", ui.Box { gap: 4.0 }, |mut v| {
+            v.col("largest_list", ui.Box { w: .Fill, gap: 0.0 }, |mut v| {
                 for j in 0..items.len() {
                     let item = items[j]
-                    let kind: str = if item.is_dir { "Folder" } else { "File" }
+                    let is_last: bool = j + 1u64 == items.len()
+                    let selected: bool = match s.selected_node {
+                        .Some(id) => id == item.node_id,
+                        .None => false,
+                    }
+                    let bg: Option<ui.Color> = if selected { .Some(t.selected) } else { .None }
+                    let row_st = v.style(ui.Style {
+                        bg: bg
+                        hover_bg: .Some(t.hover)
+                        pressed_bg: .Some(t.pressed)
+                        clip_children: true
+                    })
+                    let swatch_st = v.style(ui.Style { bg: .Some(category_color(item.category)), radius: 2.0 })
+                    let label: str = if item.is_dir { "${item.name}/" } else { item.name.clone() }
                     v.row_ix(
                         j,
                         ui.Box {
-                            w: .Fill,
-                            h: .Hug,
-                            gap: 6.0,
-                            align: .Center,
-                            style: v.style(ui.Style {
-                                bg: .Some(theme.bg),
-                                hover_bg: .Some(theme.border),
-                                pressed_bg: .Some(theme.border),
-                                radius: 4.0,
-                                pad: ui.Insets.xy(6.0, 4.0),
-                            }),
+                            w: .Fill
+                            h: .Fixed { pt: 32.0 }
+                            gap: 8.0
+                            align: .Center
+                            pad: ui.Insets.xy(16.0, 0.0)
+                            style: row_st
                         },
                         |mut v| {
-                            v.text("item_name", "${kind} ${item.name}", body_st)
-                            v.text("item_bytes", format_bytes(item.bytes), mono_st)
-                            v.text("item_cat", item.category.label(), muted_st)
+                            if !is_last {
+                                v.paint_rect(ui.PaintRect {
+                                    at: ui.Rect.new(16.0, 32.0 - HAIRLINE, SIDEBAR_W - 32.0, HAIRLINE)
+                                    fill: t.rule
+                                })
+                            }
+                            v.rect(
+                                "swatch",
+                                ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: swatch_st },
+                            )
+                            v.text_box("item_name", label, .Fill, .Fixed { pt: 18.0 }, body_st)
+                            v.text_box("item_bytes", format_bytes(item.bytes), .Fixed { pt: 76.0 }, .Fixed { pt: 18.0 }, muted_right)
                         },
                     )
                     v.on_click(.DrillNode(item.node_id))
@@ -461,119 +690,340 @@ priv fn draw_sidebar(s: AppState, mut v: ui.View<AppMsg>, theme: ui.Theme) {
     )
 }
 
-priv fn draw_writes_tab(s: AppState, mut v: ui.View<AppMsg>, theme: ui.Theme) {
-    let heading_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(theme.text) })
-    let body_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(theme.text) })
-    let muted_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(theme.muted) })
-    let mono_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MONO), color: .Some(theme.muted) })
+priv fn draw_writes_tab(s: AppState, mut v: ui.View<AppMsg>, t: Tok) {
+    let vw: f32 = v.width()
+    let rule_w: f32 = std.f32.max(0.0, vw - 64.0)
+    let strong_st = ink_style(mut v, 13.0, ui.FACE_MEDIUM, t.ink, .Left)
+    let muted_st = ink_style(mut v, 13.0, ui.FACE_REGULAR, t.muted, .Left)
+    let faint_st = ink_style(mut v, 12.0, ui.FACE_REGULAR, t.faint, .Left)
+    let th_st = ink_style(mut v, 12.0, ui.FACE_MEDIUM, t.muted, .Left)
+    let th_right_st = ink_style(mut v, 12.0, ui.FACE_MEDIUM, t.muted, .Right)
+    let name_st = ink_style(mut v, 13.0, ui.FACE_REGULAR, t.ink, .Left)
+    let rate_st = ink_style(mut v, 13.0, ui.FACE_MEDIUM, t.ink, .Right)
+    let num_st = ink_style(mut v, 13.0, ui.FACE_REGULAR, t.muted, .Right)
+    let sub_st = ink_style(mut v, 12.0, ui.FACE_REGULAR, t.muted, .Left)
+    let sub_right_st = ink_style(mut v, 12.0, ui.FACE_REGULAR, t.muted, .Right)
+    let danger_st = ink_style(mut v, 12.0, ui.FACE_MEDIUM, t.danger_fg, .Center)
+    let empty_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        color: .Some(t.muted)
+        text_trim: ui.TextTrim.Cap
+        pad: ui.Insets.xy(16.0, 0.0)
+    })
+    let btn_st = v.style(ui.Style {
+        font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center)
+        text_trim: ui.TextTrim.Cap
+        color: .Some(t.ink)
+        bg: .Some(t.control)
+        hover_bg: .Some(t.control_hover)
+        pressed_bg: .Some(t.pressed)
+        border_w: HAIRLINE
+        border: .Some(t.control_rim)
+        radius: 6.0
+        pad: ui.Insets.xy(11.0, 0.0)
+        shadow_blur: 2.0
+        shadow_dy: 1.0
+        shadow_alpha: 0.4
+    })
+    let chip_st = v.style(ui.Style {
+        font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center)
+        text_trim: ui.TextTrim.Cap
+        color: .Some(t.ink)
+        bg: .Some(t.control)
+        border_w: HAIRLINE
+        border: .Some(t.control_rim)
+        radius: 6.0
+        pad: ui.Insets.xy(11.0, 0.0)
+        shadow_blur: 2.0
+        shadow_dy: 1.0
+        shadow_alpha: 0.4
+    })
+    let tag_st = v.style(ui.Style {
+        bg: .Some(t.danger_bg)
+        radius: 4.0
+        pad: ui.Insets.xy(6.0, 0.0)
+    })
+    let table_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        radius: 8.0
+        border_w: HAIRLINE
+        border: .Some(t.edge)
+        clip_children: true
+    })
+    let header_st = v.style(ui.Style { bg: .Some(t.subtle) })
+    let row_st = v.style(ui.Style {
+        hover_bg: .Some(t.hover)
+        pressed_bg: .Some(t.pressed)
+        clip_children: true
+    })
+    let sub_row_st = v.style(ui.Style { clip_children: true })
     v.col(
         "writes_tab",
-        ui.Box { w: .Fill, h: .Fill, gap: 8.0 },
+        ui.Box {
+            w: .Fill
+            h: .Fill
+            gap: 12.0
+            pad: ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom: 16.0 }
+        },
         |mut v| {
             v.row(
-                "summary_strip",
-                ui.Box { w: .Fill, h: .Hug, gap: 16.0, align: .Center },
+                "writes_toolbar",
+                ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, gap: 8.0, align: .Center },
                 |mut v| {
-                    v.text("rate", "Rate ${format_mb_per_min(s.report.total_mb_per_min)}", heading_st)
-                    v.text("session", "Session ${format_bytes(s.report.total_session_written_bytes)}", body_st)
-                    v.text("alerts", "${s.report.alert_count} above threshold", body_st)
-                },
-            )
-            v.row(
-                "writes_controls",
-                ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center },
-                |mut v| {
-                    v.button("alert_down", "-1 GB", .AdjustAlertGb(-1i64))
-                    v.text("alert_threshold", "Alert at ${format_alert_gb(s.monitor.alert_gb_per_day())} GB/day", body_st)
-                    v.button("alert_up", "+1 GB", .AdjustAlertGb(1i64))
-                    v.button("refresh", "Refresh", .RefreshWrites)
+                    v.text_box("rate", "Rate ${format_mb_per_min(s.report.total_mb_per_min)}", .Hug, .Fixed { pt: 18.0 }, strong_st)
+                    v.text_box("session", "Session ${format_bytes(s.report.total_session_written_bytes)}", .Hug, .Fixed { pt: 18.0 }, muted_st)
+                    v.space()
+                    v.button_box("alert_down", "−", .Hug, .Fixed { pt: 28.0 }, btn_st, .AdjustAlertGb(-1i64))
+                    v.text_box(
+                        "alert_threshold",
+                        "Alert at ${format_alert_gb(s.monitor.alert_gb_per_day())} GB/day",
+                        .Hug,
+                        .Fixed { pt: 28.0 },
+                        chip_st,
+                    )
+                    v.button_box("alert_up", "+", .Hug, .Fixed { pt: 28.0 }, btn_st, .AdjustAlertGb(1i64))
+                    v.button_box("refresh", "Refresh", .Hug, .Fixed { pt: 28.0 }, btn_st, .RefreshWrites)
                     if s.live_polling {
-                        v.text("live_status", "Live every 2s", muted_st)
+                        v.text_box("live_status", "Live every 2s", .Hug, .Fixed { pt: 18.0 }, faint_st)
                     } else {
-                        v.button("live", "Start live", .StartLive)
+                        v.button_box("live", "Start live", .Hug, .Fixed { pt: 28.0 }, btn_st, .StartLive)
                     }
-                    v.button("save_history", "Save history", .FlushHistory)
+                    v.button_box("save_history", "Save history", .Hug, .Fixed { pt: 28.0 }, btn_st, .FlushHistory)
                     if !s.status.is_empty() {
-                        v.text("status", s.status, muted_st)
+                        v.text_box("status", s.status, .Hug, .Fixed { pt: 18.0 }, faint_st)
                     }
                 },
             )
-            v.text("groups_title", "Processes ranked by write rate. Click a row to expand.", heading_st)
-            v.scroll(
-                "groups",
-                ui.Box { w: .Fill, h: .Fill, gap: 4.0 },
+            v.col(
+                "writes_table",
+                ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: table_st },
                 |mut v| {
-                    let count = s.report.groups.len()
-                    let shown = if count > MAX_VISIBLE_GROUPS { MAX_VISIBLE_GROUPS } else { count }
-                    if shown == 0u64 {
-                        v.text("groups_empty", "No processes sampled yet. Press Refresh to sample disk writes.", muted_st)
-                    }
-                    for i in 0..shown {
-                        let g = s.report.groups[i]
-                        v.col_ix(
-                            i,
-                            ui.Box { w: .Fill, h: .Hug, gap: 2.0 },
-                            |mut v| {
-                                v.row(
-                                    "group_row",
-                                    ui.Box {
-                                        w: .Fill,
-                                        h: .Hug,
-                                        gap: 12.0,
-                                        align: .Center,
-                                        style: v.style(ui.Style {
-                                            bg: .Some(theme.surface),
-                                            hover_bg: .Some(theme.border),
-                                            pressed_bg: .Some(theme.border),
-                                            radius: 6.0,
-                                            pad: ui.Insets.xy(10.0, 6.0),
-                                        }),
-                                    },
+                    v.row(
+                        "table_header",
+                        ui.Box {
+                            w: .Fill
+                            h: .Fixed { pt: 32.0 }
+                            gap: 12.0
+                            align: .Center
+                            pad: ui.Insets.xy(16.0, 0.0)
+                            style: header_st
+                        },
+                        |mut v| {
+                            v.paint_rect(ui.PaintRect {
+                                at: ui.Rect.new(16.0, 32.0 - HAIRLINE, rule_w, HAIRLINE)
+                                fill: t.rule
+                            })
+                            v.text_box("h_process", "Process", .Fill, .Fixed { pt: 16.0 }, th_st)
+                            v.text_box("h_rate", "Rate", .Fixed { pt: COL_RATE }, .Fixed { pt: 16.0 }, th_right_st)
+                            v.text_box("h_session", "Session", .Fixed { pt: COL_SESSION }, .Fixed { pt: 16.0 }, th_right_st)
+                            v.text_box("h_today", "Today", .Fixed { pt: COL_TODAY }, .Fixed { pt: 16.0 }, th_right_st)
+                            v.text_box("h_total", "Total", .Fixed { pt: COL_TOTAL }, .Fixed { pt: 16.0 }, th_right_st)
+                            v.text_box("h_status", "", .Fixed { pt: COL_STATUS }, .Fixed { pt: 16.0 }, th_st)
+                        },
+                    )
+                    v.scroll(
+                        "groups",
+                        ui.Box { w: .Fill, h: .Fill, gap: 0.0 },
+                        |mut v| {
+                            let count = s.report.groups.len()
+                            let shown = if count > MAX_VISIBLE_GROUPS { MAX_VISIBLE_GROUPS } else { count }
+                            if shown == 0u64 {
+                                v.text_box("groups_empty", "No processes sampled yet. Press Refresh to sample disk writes.", .Fill, .Fixed { pt: 40.0 }, empty_st)
+                            }
+                            for i in 0..shown {
+                                let g = s.report.groups[i]
+                                v.col_ix(
+                                    i,
+                                    ui.Box { w: .Fill, h: .Hug, gap: 0.0 },
                                     |mut v| {
-                                        v.text("group_label", g.display_label, body_st)
-                                        v.text("group_rate", format_mb_per_min(g.mb_per_min), mono_st)
-                                        v.text("group_session", "Session ${format_bytes(g.session_written_bytes)}", muted_st)
-                                        v.text("group_daily", "Today ${format_bytes(g.daily_written_bytes)}", muted_st)
-                                        v.text("group_total", "Total ${format_bytes(g.total_written_bytes)}", muted_st)
-                                        if g.exceeds_alert {
-                                            ui.kit.badge(mut v, "warn", "High writes", .Danger, .Dark)
+                                        v.row(
+                                            "group_row",
+                                            ui.Box {
+                                                w: .Fill
+                                                h: .Fixed { pt: 36.0 }
+                                                gap: 12.0
+                                                align: .Center
+                                                pad: ui.Insets.xy(16.0, 0.0)
+                                                style: row_st
+                                            },
+                                            |mut v| {
+                                                v.paint_rect(ui.PaintRect {
+                                                    at: ui.Rect.new(16.0, 36.0 - HAIRLINE, rule_w, HAIRLINE)
+                                                    fill: t.rule
+                                                })
+                                                v.text_box("group_label", g.display_label, .Fill, .Fixed { pt: 18.0 }, name_st)
+                                                v.text_box("group_rate", format_mb_per_min(g.mb_per_min), .Fixed { pt: COL_RATE }, .Fixed { pt: 18.0 }, rate_st)
+                                                v.text_box("group_session", format_bytes(g.session_written_bytes), .Fixed { pt: COL_SESSION }, .Fixed { pt: 18.0 }, num_st)
+                                                v.text_box("group_daily", format_bytes(g.daily_written_bytes), .Fixed { pt: COL_TODAY }, .Fixed { pt: 18.0 }, num_st)
+                                                v.text_box("group_total", format_bytes(g.total_written_bytes), .Fixed { pt: COL_TOTAL }, .Fixed { pt: 18.0 }, num_st)
+                                                if g.exceeds_alert {
+                                                    v.row(
+                                                        "warn_cell",
+                                                        ui.Box { w: .Fixed { pt: COL_STATUS }, h: .Hug, align: .Start },
+                                                        |mut v| {
+                                                            v.row(
+                                                                "warn_tag",
+                                                                ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, align: .Center, style: tag_st },
+                                                                |mut v| {
+                                                                    v.text_box("warn_label", "High writes", .Hug, .Fixed { pt: 16.0 }, danger_st)
+                                                                },
+                                                            )
+                                                        },
+                                                    )
+                                                } else {
+                                                    v.spacer("status_empty", .Fixed { pt: COL_STATUS }, .Fixed { pt: 1.0 })
+                                                }
+                                            },
+                                        )
+                                        v.on_click(.ToggleGroupExpand(g.group_name.clone()))
+                                        if s.expanded_groups.contains(g.group_name) {
+                                            let proc_count = g.procs.len()
+                                            let proc_shown = if proc_count > MAX_VISIBLE_PROCS { MAX_VISIBLE_PROCS } else { proc_count }
+                                            for j in 0..proc_shown {
+                                                let p = g.procs[j]
+                                                v.row_ix(
+                                                    j,
+                                                    ui.Box {
+                                                        w: .Fill
+                                                        h: .Fixed { pt: 30.0 }
+                                                        gap: 12.0
+                                                        align: .Center
+                                                        pad: ui.Insets { left: 28.0, top: 0.0, right: 16.0, bottom: 0.0 }
+                                                        style: sub_row_st
+                                                    },
+                                                    |mut v| {
+                                                        v.text_box("proc_name", "PID ${p.pid}  ${p.name}", .Fill, .Fixed { pt: 16.0 }, sub_st)
+                                                        v.text_box("proc_rate", format_mb_per_min(bps_to_mb_per_min(p.bytes_per_sec)), .Fixed { pt: COL_RATE }, .Fixed { pt: 16.0 }, sub_right_st)
+                                                        v.text_box("proc_session", format_bytes(p.session_written_bytes), .Fixed { pt: COL_SESSION }, .Fixed { pt: 16.0 }, sub_right_st)
+                                                        v.text_box("proc_today", "", .Fixed { pt: COL_TODAY }, .Fixed { pt: 16.0 }, sub_right_st)
+                                                        v.text_box("proc_total", format_bytes(p.total_written_bytes), .Fixed { pt: COL_TOTAL }, .Fixed { pt: 16.0 }, sub_right_st)
+                                                        v.spacer("proc_status", .Fixed { pt: COL_STATUS }, .Fixed { pt: 1.0 })
+                                                    },
+                                                )
+                                            }
                                         }
                                     },
                                 )
-                                if s.expanded_groups.contains(g.group_name) {
-                                    let proc_count = g.procs.len()
-                                    let proc_shown = if proc_count > MAX_VISIBLE_PROCS { MAX_VISIBLE_PROCS } else { proc_count }
-                                    for j in 0..proc_shown {
-                                        let p = g.procs[j]
-                                        v.row_ix(
-                                            j,
-                                            ui.Box {
-                                                w: .Fill,
-                                                h: .Hug,
-                                                gap: 12.0,
-                                                align: .Center,
-                                                pad: ui.Insets.xy(28.0, 3.0),
-                                            },
-                                            |mut v| {
-                                                v.text("proc_name", "PID ${p.pid}  ${p.name}", mono_st)
-                                                v.text("proc_rate", format_mb_per_min(bps_to_mb_per_min(p.bytes_per_sec)), mono_st)
-                                                v.text("proc_total", "Total ${format_bytes(p.total_written_bytes)}", muted_st)
-                                            },
-                                        )
-                                    }
-                                }
-                            },
-                        )
-                        v.on_click(.ToggleGroupExpand(g.group_name.clone()))
-                    }
+                            }
+                        },
+                    )
                 },
             )
         },
     )
 }
 
+/// Fits one label into `max_w` points, ending with an ellipsis when it must shorten. Returns ""
+/// when the label is empty or fewer than 3 characters fit.
+priv fn fit_label(mut v: ui.View<AppMsg>, text: str, max_w: f32, font: ui.Font) -> str {
+    if text.is_empty() || !(max_w > 0.0) {
+        return ""
+    }
+    if v.measure_text(text, font) <= max_w {
+        return text.clone()
+    }
+    if v.measure_text("…", font) > max_w {
+        return ""
+    }
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let n: u64 = bytes.len()
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    let best: u64 = 0u64
+    let found: bool = false
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo + 1u64) / 2u64
+        let cut: u64 = ui.snap_utf8_cluster(bytes.view_of(), 0u64, n, mid)
+        let candidate: str = "${text[0..cut]}…"
+        if v.measure_text(candidate, font) <= max_w {
+            best = cut
+            found = true
+            lo = mid
+        } else {
+            hi = mid - 1u64
+        }
+    }
+    if !found {
+        return ""
+    }
+    let out: str = "${text[0..best]}…"
+    let chars: u64 = 0u64
+    for _c in out.chars() {
+        chars = chars + 1u64
+    }
+    if chars < 3u64 {
+        return ""
+    }
+    out
+}
+
+priv fn draw_treemap_labels(tree: DirTree, cells: [TreemapCell], mut v: ui.View<AppMsg>, t: Tok) {
+    let name_font: ui.Font = ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    let size_font: ui.Font = ui.Font.sized(12.0, ui.FACE_REGULAR)
+    let size_color: ui.Color = t.ink.with_alpha(0.72)
+    let i: u64 = 0u64
+    while i < cells.len() {
+        let cell: TreemapCell = cells[i]
+        let r: TreemapRect = cell.rect
+        if r.w >= 72.0 && r.h >= 40.0 {
+            match tree.node_view(cell.node_id) {
+                .Some(node) => {
+                    let avail: f32 = r.w - 16.0
+                    let name_fit: str = fit_label(mut v, node.name, avail, name_font)
+                    if !name_fit.is_empty() {
+                        let _ = v.paint_text(name_fit, ui.PaintText {
+                            at: ui.Rect.new(r.x + 8.0, r.y + 8.0, avail, 16.0)
+                            color: t.ink
+                            font: name_font
+                            trim_cap: true
+                        })
+                    }
+                    if r.h >= 56.0 {
+                        let size_fit: str = fit_label(mut v, format_bytes(cell.bytes), avail, size_font)
+                        if !size_fit.is_empty() {
+                            let _ = v.paint_text(size_fit, ui.PaintText {
+                                at: ui.Rect.new(r.x + 8.0, r.y + 26.0, avail, 16.0)
+                                color: size_color
+                                font: size_font
+                                trim_cap: true
+                            })
+                        }
+                    }
+                },
+                .None => (),
+            }
+        }
+        i = i + 1u64
+    }
+    if cells.len() == 0u64 {
+        let empty_st = ink_style(mut v, 13.0, ui.FACE_REGULAR, t.muted, .Center)
+        v.col(
+            "empty_state",
+            ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center },
+            |mut v| {
+                v.text_box("empty_message", "This folder is empty.", .Hug, .Fixed { pt: 18.0 }, empty_st)
+            },
+        )
+    }
+}
+
+priv fn is_last_nonzero_category(cats: [CategoryTotal], at: u64) -> bool {
+    let k: u64 = at + 1u64
+    while k < cats.len() {
+        if cats[k].bytes > 0u64 {
+            return false
+        }
+        k = k + 1u64
+    }
+    true
+}
+
+priv fn treemap_bounds_ok(w: f32, h: f32) -> bool {
+    w > 10.0 && h > 10.0 && std.f32.is_finite(w) && std.f32.is_finite(h)
+}
+
 priv fn ensure_treemap_size(mut s: AppState, w: f32, h: f32) {
-    if w > 10.0 && h > 10.0 && (w != s.treemap_w || h != s.treemap_h) {
+    if treemap_bounds_ok(w, h) && (w != s.treemap_w || h != s.treemap_h) {
         s.treemap_w = w
         s.treemap_h = h
         refresh_cells(mut s)

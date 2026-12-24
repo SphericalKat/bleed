@@ -1,6 +1,7 @@
 namespace bleed
 
 priv const VERSION_TEXT: str = "bleed 0.1.0\n"
+priv const MAX_INTERVAL_SEC: u64 = 86400u64
 
 priv const HELP_TEXT: str = "Bleed storage inspector and SSD write monitor.\n\nUsage:\n  bleed [DIR]                                  Open the desktop window for DIR (default: .)\n  bleed scan [DIR] [--top N] [--json]\n                                               Scan DIR and print a storage summary\n  bleed writes [--once] [--interval SEC] [--alert-gb F] [--json]\n                                               Show per-process disk writes\n  bleed --help | -h                            Show this help\n  bleed --version | -V                         Show the version\n\nOptions:\n  --top N         Number of largest files to list (default: 10)\n  --once          Take one write sample and exit\n  --interval SEC  Seconds between write samples (default: 2)\n  --alert-gb F    Daily write alert threshold in GB (default: 5)\n  --json          Print machine-readable JSON\n\nBleed is read-only and never deletes files.\n"
 
@@ -43,13 +44,55 @@ pub fn parse_cli(args: [str]) -> Result<CliCommand, str> {
     if first == "writes" {
         return parse_writes_args(args)
     }
-    if first.starts_with("-") {
-        return .Err("Unknown option: ${first}. Run bleed --help for usage.")
+    parse_gui_args(args)
+}
+
+priv fn parse_gui_args(args: [str]) -> Result<CliCommand, str> {
+    let dir: str = "."
+    let dir_set: bool = false
+    let end_opts: bool = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if !end_opts && arg == "--" {
+            end_opts = true
+            i = i + 1u64
+            continue
+        }
+        if !end_opts && arg == "--headless-render" {
+            let value: str = match flag_value(args, i, "--headless-render") {
+                .Ok(v) => v,
+                .Err(message) => return .Err(message),
+            }
+            if value.is_empty() {
+                return .Err("--headless-render expects a PNG output path.")
+            }
+            i = i + 2u64
+            continue
+        }
+        if !end_opts && arg == "--frames" {
+            let value: str = match flag_value(args, i, "--frames") {
+                .Ok(v) => v,
+                .Err(message) => return .Err(message),
+            }
+            match parse_u64_value(value) {
+                .Some(_n) => (),
+                .None => return .Err("--frames expects a whole number of frames."),
+            }
+            i = i + 2u64
+            continue
+        }
+        if !end_opts && arg.starts_with("-") {
+            return .Err("Unknown option: ${arg}. Run bleed --help for usage.")
+        }
+        if dir_set {
+            return .Err("Unexpected extra argument: ${arg}. Run bleed --help for usage.")
+        }
+        dir = arg.clone()
+        dir_set = true
+        i = i + 1u64
     }
-    if args.len() > 1u64 {
-        return .Err("Unexpected extra argument: ${args[1]}. Run bleed --help for usage.")
-    }
-    .Ok(.Gui { dir: first.clone() })
+    .Ok(.Gui { dir: dir })
 }
 
 @derive(Eq, Show, Copy)
@@ -100,11 +143,15 @@ priv fn run_scan(dir: str, top: u64, json: bool) -> u8 needs { std.sys.Fs, std.s
 priv fn run_writes(
     once: bool,
     interval_sec: u64,
-    interval_explicit: bool,
+    _interval_explicit: bool,
     alert_gb: f64,
     json: bool,
 ) -> u8 needs { IoProbe, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    let wait: std.time.Duration = if once && !interval_explicit {
+    if !once && (interval_sec < 1u64 || interval_sec > MAX_INTERVAL_SEC) {
+        std.sys.Stdio.eprintln("--interval expects a whole number of seconds between 1 and 86400.")
+        return 1u8
+    }
+    let wait: std.time.Duration = if once {
         std.time.millis(200)
     } else {
         std.time.seconds(interval_sec.to_i64())
@@ -196,15 +243,21 @@ priv fn parse_scan_args(args: [str]) -> Result<CliCommand, str> {
     let dir_set: bool = false
     let top: u64 = 10u64
     let json: bool = false
+    let end_opts: bool = false
     let i: u64 = 1u64
     while i < args.len() {
         let arg = args[i]
-        if arg == "--json" {
+        if !end_opts && arg == "--" {
+            end_opts = true
+            i = i + 1u64
+            continue
+        }
+        if !end_opts && arg == "--json" {
             json = true
             i = i + 1u64
             continue
         }
-        if arg == "--top" {
+        if !end_opts && arg == "--top" {
             let value: str = match flag_value(args, i, "--top") {
                 .Ok(v) => v,
                 .Err(message) => return .Err(message),
@@ -216,7 +269,7 @@ priv fn parse_scan_args(args: [str]) -> Result<CliCommand, str> {
             i = i + 2u64
             continue
         }
-        if arg.starts_with("-") {
+        if !end_opts && arg.starts_with("-") {
             return .Err("Unknown option: ${arg}. Run bleed --help for usage.")
         }
         if dir_set {
@@ -284,6 +337,9 @@ priv fn parse_writes_args(args: [str]) -> Result<CliCommand, str> {
             continue
         }
         return .Err("Unknown option: ${arg}. Run bleed --help for usage.")
+    }
+    if !once && interval_sec > MAX_INTERVAL_SEC {
+        return .Err("--interval expects a whole number of seconds between 1 and 86400.")
     }
     .Ok(.Writes {
         once: once,
