@@ -1,0 +1,371 @@
+namespace bleed
+
+@derive(Eq, Show, Copy)
+pub struct TreemapRect {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+@derive(Eq, Show, Copy)
+pub struct TreemapCell {
+    pub node_id: u64
+    pub rect: TreemapRect
+    pub bytes: u64
+    pub category: StorageCategory
+    pub depth: u32
+    pub is_dir: bool
+}
+
+@derive(Eq, Show)
+pub struct BreadcrumbItem {
+    pub node_id: u64
+    pub name: str
+}
+
+/// Squarified treemap layout (Bruls-Huizing-van Wijk) over the positive-byte direct children of `root_id`
+/// (or a single cell for `root_id` itself when `root_id` is a non-empty file).
+/// Caps output length to `max_rects` (when positive children exceed `max_rects`, aggregates the remaining
+/// tail bytes into the final cell so area is conserved: sum of cell areas == bounds.w * bounds.h).
+/// Returns `[]` if `bounds.w <= 0.0`, `bounds.h <= 0.0`, `max_rects == 0`, or total bytes == 0.
+pub fn layout_treemap(
+    tree: DirTree,
+    root_id: u64,
+    bounds: TreemapRect,
+    max_rects: u64,
+) -> Vec<TreemapCell> {
+    if max_rects == 0u64
+        || bounds.w <= 0.0
+        || bounds.h <= 0.0
+        || !std.f32.is_finite(bounds.w)
+        || !std.f32.is_finite(bounds.h)
+    {
+        return Vec.new()
+    }
+    let root: view DirNode = match tree.node_view(root_id) {
+        .Some(node) => node,
+        .None => return Vec.new(),
+    }
+    if root.bytes == 0u64 {
+        return Vec.new()
+    }
+    if !root.is_dir {
+        let cell: TreemapCell = TreemapCell {
+            node_id: root.id,
+            rect: bounds,
+            bytes: root.bytes,
+            category: root.category,
+            depth: 0u32,
+            is_dir: false,
+        }
+        let single: Vec<TreemapCell> = Vec.with_capacity(1u64)
+        single.push(cell)
+        return single
+    }
+    let items: Vec<LayoutItem> = collect_positive_children(tree, root)
+    if items.len() == 0u64 {
+        return Vec.new()
+    }
+    squarify_items(cap_layout_items(move items, max_rects), bounds)
+}
+
+/// Hit-tests `(x, y)` in local treemap bounds coordinates, returning `Some(cell.node_id)` or `None`.
+pub fn hit_test(cells: [TreemapCell], x: f32, y: f32) -> Option<u64> {
+    let i: u64 = cells.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let cell: TreemapCell = cells[i]
+        let r: TreemapRect = cell.rect
+        if x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h {
+            return .Some(cell.node_id)
+        }
+    }
+    .None
+}
+
+/// Builds the `[root, ..., node_id]` breadcrumb trail for drill-down navigation.
+pub fn breadcrumb_path(tree: DirTree, node_id: u64) -> Vec<BreadcrumbItem> {
+    let trail: Vec<BreadcrumbItem> = Vec.with_capacity(tree.nodes.len())
+    if node_id >= tree.nodes.len() {
+        return trail
+    }
+    let cur: u64 = node_id
+    let steps: u64 = 0u64
+    let max_steps: u64 = tree.nodes.len()
+    while cur != NO_NODE_ID && steps <= max_steps {
+        let .Some(node) = tree.node_view(cur) else { break }
+        trail.push(BreadcrumbItem { node_id: node.id, name: node.name.clone() })
+        cur = node.parent
+        steps = steps + 1u64
+    }
+    trail.reverse()
+    trail
+}
+
+/// Returns the linear sRGB `ui.Color` for a `StorageCategory`.
+pub fn category_color(cat: StorageCategory) -> ui.Color {
+    match cat {
+        .AppSupport => ui.Color.from_rgb(0x3B82F6u32, 1.0),
+        .Caches => ui.Color.from_rgb(0xF59E0Bu32, 1.0),
+        .DevArtifacts => ui.Color.from_rgb(0x8B5CF6u32, 1.0),
+        .SystemAndVms => ui.Color.from_rgb(0xEF4444u32, 1.0),
+        .Media => ui.Color.from_rgb(0x10B981u32, 1.0),
+        .Other => ui.Color.from_rgb(0x64748Bu32, 1.0),
+    }
+}
+
+/// Generates GPU `TriInst` mesh for `v.tris(...)` in local container coordinates `(0, 0)..(bounds.w, bounds.h)`,
+/// applying crisp `gutter_pt` (typically `1.0`) visual gutters and highlighting `hovered_id`.
+pub fn build_treemap_tris(
+    cells: [TreemapCell],
+    hovered_id: Option<u64>,
+    gutter_pt: f32,
+) -> Vec<ui.engine.TriInst> {
+    let out: Vec<ui.engine.TriInst> = Vec.with_capacity(cells.len() * 2u64 + 4u64)
+    let sharp: u32 = ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA
+    let white: ui.Color = ui.Color.from_rgb(0xFFFFFFu32, 1.0)
+    let half: f32 = if gutter_pt > 0.0 { gutter_pt * 0.5 } else { 0.0 }
+    let i: u64 = 0u64
+    while i < cells.len() {
+        let cell: TreemapCell = cells[i]
+        let r: TreemapRect = cell.rect
+        let inset_x: f32 = if r.w > gutter_pt + 1.0 {
+            half
+        } else {
+            std.f32.min(half, std.f32.max(0.0, (r.w - 1.0) * 0.5))
+        }
+        let inset_y: f32 = if r.h > gutter_pt + 1.0 {
+            half
+        } else {
+            std.f32.min(half, std.f32.max(0.0, (r.h - 1.0) * 0.5))
+        }
+        let x0: f32 = r.x + inset_x
+        let y0: f32 = r.y + inset_y
+        let x1: f32 = r.x + r.w - inset_x
+        let y1: f32 = r.y + r.h - inset_y
+        let base: ui.Color = category_color(cell.category)
+        let hovered: bool = match hovered_id {
+            .Some(hid) => hid == cell.node_id,
+            .None => false,
+        }
+        if hovered {
+            let rim: ui.Color = ui.Color.over_srgb(base, white, 0.75)
+            push_solid_quad(mut out, x0, y0, x1, y1, rim, sharp)
+            if x1 - x0 > 4.0 && y1 - y0 > 4.0 {
+                let fill: ui.Color = ui.Color.over_srgb(base, white, 0.25)
+                push_solid_quad(mut out, x0 + 1.5, y0 + 1.5, x1 - 1.5, y1 - 1.5, fill, sharp)
+            }
+        } else {
+            let top: ui.Color = ui.Color.over_srgb(base, white, 0.10)
+            push_gradient_quad(mut out, x0, y0, x1, y1, top, base, sharp)
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+@derive(Copy)
+priv struct LayoutItem {
+    node_id: u64
+    bytes: u64
+    category: StorageCategory
+    is_dir: bool
+}
+
+priv fn collect_positive_children(tree: DirTree, root: view DirNode) -> Vec<LayoutItem> {
+    if !root.is_dir || root.child_count == 0u64 {
+        return Vec.new()
+    }
+    let first: u64 = root.first_child
+    let end: u64 = first.saturating_add(root.child_count)
+    let bound: u64 = if end < tree.nodes.len() { end } else { tree.nodes.len() }
+    let ids: Vec<u64> = Vec.with_capacity(root.child_count)
+    let i: u64 = first
+    while i < bound {
+        if tree.nodes[i].bytes > 0u64 {
+            ids.push(tree.nodes[i].id)
+        }
+        i = i + 1u64
+    }
+    ids.sort_by(|a: u64, b: u64| -> std.Ordering {
+        let an: view DirNode = tree.nodes[a]
+        let bn: view DirNode = tree.nodes[b]
+        if an.bytes > bn.bytes {
+            .Less
+        } else if an.bytes < bn.bytes {
+            .Greater
+        } else {
+            an.name.cmp(bn.name)
+        }
+    })
+    let items: Vec<LayoutItem> = Vec.with_capacity(ids.len())
+    for id in ids {
+        let node: view DirNode = tree.nodes[id]
+        items.push(LayoutItem {
+            node_id: node.id,
+            bytes: node.bytes,
+            category: node.category,
+            is_dir: node.is_dir,
+        })
+    }
+    items
+}
+
+priv fn cap_layout_items(move items: Vec<LayoutItem>, max_rects: u64) -> Vec<LayoutItem> {
+    if items.len() <= max_rects {
+        return items
+    }
+    let keep: u64 = max_rects - 1u64
+    let capped: Vec<LayoutItem> = Vec.with_capacity(max_rects)
+    let i: u64 = 0u64
+    while i < keep {
+        capped.push(items[i])
+        i = i + 1u64
+    }
+    let tail: LayoutItem = items[keep]
+    let folded: u64 = tail.bytes
+    let j: u64 = keep + 1u64
+    while j < items.len() {
+        folded = folded.saturating_add(items[j].bytes)
+        j = j + 1u64
+    }
+    capped.push(LayoutItem {
+        node_id: tail.node_id,
+        bytes: folded,
+        category: tail.category,
+        is_dir: tail.is_dir,
+    })
+    capped
+}
+
+priv fn squarify_items(items: Vec<LayoutItem>, bounds: TreemapRect) -> Vec<TreemapCell> {
+    let cells: Vec<TreemapCell> = Vec.with_capacity(items.len())
+    let total_bytes: f64 = 0.0
+    for item in items {
+        total_bytes = total_bytes + item.bytes.to_f64()
+    }
+    let rx: f64 = bounds.x.to_f64()
+    let ry: f64 = bounds.y.to_f64()
+    let rem_w: f64 = bounds.w.to_f64()
+    let rem_h: f64 = bounds.h.to_f64()
+    let rem_bytes: f64 = total_bytes
+    let i: u64 = 0u64
+    while i < items.len() && rem_w > 0.0 && rem_h > 0.0 && rem_bytes > 0.0 {
+        let horizontal: bool = rem_w < rem_h
+        let short: f64 = if horizontal { rem_w } else { rem_h }
+        let unit: f64 = (rem_w * rem_h) / rem_bytes
+        let start: u64 = i
+        let row_bytes: f64 = 0.0
+        let row_area: f64 = 0.0
+        let row_min: f64 = 0.0
+        let row_max: f64 = 0.0
+        let row_worst: f64 = 0.0
+        let has_row: bool = false
+        while i < items.len() {
+            let area: f64 = items[i].bytes.to_f64() * unit
+            let next_area: f64 = row_area + area
+            let thick: f64 = next_area / short
+            let next_min: f64 = if has_row { std.f64.min(row_min, area) } else { area }
+            let next_max: f64 = if has_row { std.f64.max(row_max, area) } else { area }
+            let thick_sq: f64 = thick * thick
+            let worst: f64 = std.f64.max(next_max / thick_sq, thick_sq / next_min)
+            if has_row && worst > row_worst {
+                break
+            }
+            row_bytes = row_bytes + items[i].bytes.to_f64()
+            row_area = next_area
+            row_min = next_min
+            row_max = next_max
+            row_worst = worst
+            has_row = true
+            i = i + 1u64
+        }
+        if horizontal {
+            let strip_h: f64 = if i == items.len() { rem_h } else { row_area / rem_w }
+            let strip_end_x: f64 = rx + rem_w
+            let pos: f64 = rx
+            for j in start..i {
+                let item: LayoutItem = items[j]
+                let w: f64 = if j + 1u64 == i {
+                    strip_end_x - pos
+                } else {
+                    (item.bytes.to_f64() * unit) / strip_h
+                }
+                cells.push(TreemapCell {
+                    node_id: item.node_id,
+                    rect: TreemapRect {
+                        x: pos.to_f32(),
+                        y: ry.to_f32(),
+                        w: w.to_f32(),
+                        h: strip_h.to_f32(),
+                    },
+                    bytes: item.bytes,
+                    category: item.category,
+                    depth: 1u32,
+                    is_dir: item.is_dir,
+                })
+                pos = pos + w
+            }
+            ry = ry + strip_h
+            rem_h = rem_h - strip_h
+        } else {
+            let strip_w: f64 = if i == items.len() { rem_w } else { row_area / rem_h }
+            let strip_end_y: f64 = ry + rem_h
+            let pos: f64 = ry
+            for j in start..i {
+                let item: LayoutItem = items[j]
+                let h: f64 = if j + 1u64 == i {
+                    strip_end_y - pos
+                } else {
+                    (item.bytes.to_f64() * unit) / strip_w
+                }
+                cells.push(TreemapCell {
+                    node_id: item.node_id,
+                    rect: TreemapRect {
+                        x: rx.to_f32(),
+                        y: pos.to_f32(),
+                        w: strip_w.to_f32(),
+                        h: h.to_f32(),
+                    },
+                    bytes: item.bytes,
+                    category: item.category,
+                    depth: 1u32,
+                    is_dir: item.is_dir,
+                })
+                pos = pos + h
+            }
+            rx = rx + strip_w
+            rem_w = rem_w - strip_w
+        }
+        rem_bytes = rem_bytes - row_bytes
+    }
+    cells
+}
+
+priv fn push_solid_quad(
+    mut out: Vec<ui.engine.TriInst>,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    ink: ui.Color,
+    sharp: u32,
+) {
+    out.push(ui.engine.tri_solid(x0, y0, x1, y0, x1, y1, ink, 1.0, ui.engine.NO_CLIP, sharp))
+    out.push(ui.engine.tri_solid(x0, y0, x1, y1, x0, y1, ink, 1.0, ui.engine.NO_CLIP, sharp))
+}
+
+priv fn push_gradient_quad(
+    mut out: Vec<ui.engine.TriInst>,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    top: ui.Color,
+    bottom: ui.Color,
+    sharp: u32,
+) {
+    out.push(ui.engine.tri_inst(x0, y0, x1, y0, x1, y1, top, top, bottom, 1.0, ui.engine.NO_CLIP, sharp))
+    out.push(ui.engine.tri_inst(x0, y0, x1, y1, x0, y1, top, bottom, bottom, 1.0, ui.engine.NO_CLIP, sharp))
+}
