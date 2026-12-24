@@ -1,0 +1,362 @@
+namespace bleed
+
+pub const DEFAULT_ALERT_GB_PER_DAY: f64 = 5.0
+pub const BYTES_PER_GB_F64: f64 = 1_073_741_824.0
+pub const BYTES_PER_MB_F64: f64 = 1_048_576.0
+
+pub shareable extern service IoShimSys {
+    fn list_pids(mut pids_out: [i32]) -> u32 = "bleed_io_list_pids"
+    fn pid_info(pid: i32, mut io_out: [u64], mut name_out: [u8]) -> i32 = "bleed_io_pid_info"
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ProcIoSample {
+    pub pid: i32
+    pub name: str
+    pub bytes_read: u64
+    pub bytes_written: u64
+}
+
+/// Testable process I/O sampling seam.
+pub service IoProbe {
+    fn sample_processes() -> Vec<ProcIoSample>
+}
+
+/// Production macOS (libproc RUSAGE_INFO_V4) / Linux (/proc/<pid>/io) layer.
+pub layer LiveIoProbe: IoProbe needs { IoShimSys } {
+    fn sample_processes() -> Vec<ProcIoSample> {
+        let pids: [i32; 4096] = [0i32; 4096]
+        let count = IoShimSys.list_pids(mut pids)
+        let io_buf: [u64; 3] = [0u64; 3]
+        let name_buf: [u8; 512] = [0u8; 512]
+        let samples: Vec<ProcIoSample> = Vec.with_capacity(count.to_u64())
+        let i: u64 = 0
+        while i < count.to_u64() {
+            let pid = pids[i]
+            if pid > 0 {
+                let copied = IoShimSys.pid_info(pid, mut io_buf, mut name_buf)
+                if copied > 0 {
+                    let n = copied.to_u64()
+                    let name = try {
+                        std.text.from_utf8_slice(name_buf[0..n])?
+                    } catch {
+                        std.Malformed { .. } => "pid-${pid}",
+                    }
+                    samples.push(ProcIoSample {
+                        pid,
+                        name,
+                        bytes_read: io_buf[0],
+                        bytes_written: io_buf[1],
+                    })
+                }
+            }
+            i += 1u64
+        }
+        samples
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ProcWriteRow {
+    pub pid: i32
+    pub name: str
+    pub bytes_per_sec: u64
+    pub session_written_bytes: u64
+    pub total_written_bytes: u64
+    pub total_read_bytes: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AppWriteGroup {
+    pub group_name: str
+    pub display_label: str
+    pub proc_count: u64
+    pub bytes_per_sec: u64
+    pub mb_per_min: f64
+    pub projected_gb_per_day: f64
+    pub session_written_bytes: u64
+    pub daily_written_bytes: u64
+    pub total_written_bytes: u64
+    pub exceeds_alert: bool
+    pub procs: Vec<ProcWriteRow>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WriteReport {
+    pub sample_interval_ms: u64
+    pub alert_gb_per_day: f64
+    pub total_bytes_per_sec: u64
+    pub total_mb_per_min: f64
+    pub total_session_written_bytes: u64
+    pub alert_count: u64
+    pub groups: Vec<AppWriteGroup>
+}
+
+priv struct PidBaseline {
+    priv name: str
+    priv last_written: u64
+    priv session_written: u64
+}
+
+priv struct GroupAccum {
+    priv group_name: str
+    priv bytes_per_sec: u64
+    priv total_written: u64
+    priv procs: Vec<ProcWriteRow>
+}
+
+pub struct WriteMonitor {
+    priv alert_gb_per_day: f64
+    priv prev_ns: Option<u64>
+    priv pids: Map<i32, PidBaseline>
+    priv group_session: Map<str, u64>
+    priv daily_baselines: Map<str, u64>
+}
+
+pub fn WriteMonitor.new(alert_gb_per_day: f64) -> WriteMonitor {
+    WriteMonitor {
+        alert_gb_per_day: normalize_alert(alert_gb_per_day),
+        prev_ns: .None,
+        pids: Map.new<i32, PidBaseline>(),
+        group_session: Map.new<str, u64>(),
+        daily_baselines: Map.new<str, u64>(),
+    }
+}
+
+pub fn WriteMonitor.alert_gb_per_day(m: WriteMonitor) -> f64 {
+    m.alert_gb_per_day
+}
+
+pub fn WriteMonitor.set_alert_gb_per_day(mut m: WriteMonitor, alert_gb_per_day: f64) {
+    m.alert_gb_per_day = normalize_alert(alert_gb_per_day)
+}
+
+pub fn WriteMonitor.set_daily_baselines(mut m: WriteMonitor, baselines: Map<str, u64>) {
+    m.daily_baselines = baselines.clone()
+}
+
+/// Ingests a raw sample batch at monotonic timestamp `now_ns`, updates per-PID baselines,
+/// accumulates session deltas, and returns both the ranked WriteReport and a per-group delta map
+/// (`group_name -> delta_bytes_written_since_previous_sample`) suitable for feeding HistoryStore.
+pub fn WriteMonitor.ingest_samples(
+    mut m: WriteMonitor,
+    samples: Vec<ProcIoSample>,
+    now_ns: u64,
+) -> (WriteReport, Map<str, u64>) {
+    let first = m.prev_ns is .None
+    let dt_ns: u64 = match m.prev_ns {
+        .Some(prev) => now_ns.saturating_sub(prev),
+        .None => 0u64,
+    }
+
+    let delta_map: Map<str, u64> = Map.new<str, u64>()
+    let groups_acc: Vec<GroupAccum> = Vec.new()
+
+    for sample in samples {
+        let group_name = normalize_group_name(sample.name)
+        let pid = sample.pid
+
+        let prev_name_same = false
+        let prev_last: u64 = 0u64
+        let prev_session: u64 = 0u64
+        if m.pids.get_view(pid) is .Some(prev) {
+            prev_name_same = prev.name == sample.name
+            prev_last = prev.last_written
+            prev_session = prev.session_written
+        }
+
+        let delta: u64 = 0u64
+        let session: u64 = 0u64
+        if !first && prev_name_same && sample.bytes_written >= prev_last {
+            delta = sample.bytes_written - prev_last
+            session = prev_session.saturating_add(delta)
+        }
+        m.pids.insert(pid, PidBaseline {
+            name: sample.name.clone(),
+            last_written: sample.bytes_written,
+            session_written: session,
+        })
+
+        if delta > 0u64 {
+            let prev_delta = delta_map.get_cloned(group_name) ?? 0u64
+            delta_map.insert(group_name.clone(), prev_delta.saturating_add(delta))
+            let prev_group = m.group_session.get_cloned(group_name) ?? 0u64
+            m.group_session.insert(group_name.clone(), prev_group.saturating_add(delta))
+        }
+
+        let proc_bps: u64 = if dt_ns > 0u64 {
+            ((delta.to_f64() * 1_000_000_000.0) / dt_ns.to_f64()).to_u64()
+        } else {
+            0u64
+        }
+        let row = ProcWriteRow {
+            pid,
+            name: sample.name.clone(),
+            bytes_per_sec: proc_bps,
+            session_written_bytes: session,
+            total_written_bytes: sample.bytes_written,
+            total_read_bytes: sample.bytes_read,
+        }
+
+        let found: Option<u64> = for gi in 0..groups_acc.len() {
+            if groups_acc[gi].group_name == group_name {
+                break .Some(gi)
+            }
+        } else {
+            .None
+        }
+        match found {
+            .Some(gi) => {
+                groups_acc[gi].bytes_per_sec = groups_acc[gi].bytes_per_sec.saturating_add(proc_bps)
+                groups_acc[gi].total_written = groups_acc[gi].total_written.saturating_add(sample.bytes_written)
+                groups_acc[gi].procs.push(row)
+            },
+            .None => {
+                let procs: Vec<ProcWriteRow> = Vec.new()
+                procs.push(row)
+                groups_acc.push(GroupAccum {
+                    group_name,
+                    bytes_per_sec: proc_bps,
+                    total_written: sample.bytes_written,
+                    procs,
+                })
+            },
+        }
+    }
+
+    m.prev_ns = .Some(now_ns)
+
+    let groups: Vec<AppWriteGroup> = Vec.with_capacity(groups_acc.len())
+    for acc in move groups_acc {
+        let group_name = acc.group_name
+        let group_bps = acc.bytes_per_sec
+        let group_total_written = acc.total_written
+        let procs = acc.procs
+
+        let group_session = m.group_session.get_cloned(group_name) ?? 0u64
+        let baseline_daily = m.daily_baselines.get_cloned(group_name) ?? 0u64
+        let daily_written = baseline_daily.saturating_add(group_session)
+        let mb_per_min = (group_bps.to_f64() * 60.0) / BYTES_PER_MB_F64
+        let projected_gb_per_day = (group_bps.to_f64() * 86400.0) / BYTES_PER_GB_F64
+        let daily_gb = daily_written.to_f64() / BYTES_PER_GB_F64
+        let exceeds_alert = projected_gb_per_day >= m.alert_gb_per_day || daily_gb >= m.alert_gb_per_day
+        let proc_count = procs.len()
+        let display_label = if proc_count > 1u64 {
+            "${group_name} (${proc_count} procs)"
+        } else {
+            group_name.clone()
+        }
+        procs.sort_by(|a: ProcWriteRow, b: ProcWriteRow| -> std.Ordering {
+            b.bytes_per_sec.cmp(a.bytes_per_sec)
+                .then(b.total_written_bytes.cmp(a.total_written_bytes))
+                .then(a.pid.cmp(b.pid))
+        })
+        groups.push(AppWriteGroup {
+            group_name,
+            display_label,
+            proc_count,
+            bytes_per_sec: group_bps,
+            mb_per_min,
+            projected_gb_per_day,
+            session_written_bytes: group_session,
+            daily_written_bytes: daily_written,
+            total_written_bytes: group_total_written,
+            exceeds_alert,
+            procs,
+        })
+    }
+
+    groups.sort_by(|a: AppWriteGroup, b: AppWriteGroup| -> std.Ordering {
+        b.bytes_per_sec.cmp(a.bytes_per_sec)
+            .then(b.session_written_bytes.cmp(a.session_written_bytes))
+            .then(b.total_written_bytes.cmp(a.total_written_bytes))
+            .then(a.group_name.cmp(b.group_name))
+    })
+
+    let total_bps: u64 = 0u64
+    let total_session: u64 = 0u64
+    let alert_count: u64 = 0u64
+    for group in groups {
+        total_bps = total_bps.saturating_add(group.bytes_per_sec)
+        total_session = total_session.saturating_add(group.session_written_bytes)
+        if group.exceeds_alert {
+            alert_count += 1u64
+        }
+    }
+
+    let report = WriteReport {
+        sample_interval_ms: dt_ns / 1_000_000u64,
+        alert_gb_per_day: m.alert_gb_per_day,
+        total_bytes_per_sec: total_bps,
+        total_mb_per_min: (total_bps.to_f64() * 60.0) / BYTES_PER_MB_F64,
+        total_session_written_bytes: total_session,
+        alert_count,
+        groups,
+    }
+    (report, delta_map)
+}
+
+/// Convenience wrapper calling `IoProbe.sample_processes()` and `WriteMonitor.ingest_samples`.
+pub fn WriteMonitor.sample_now(
+    mut m: WriteMonitor,
+    now_ns: u64,
+) -> (WriteReport, Map<str, u64>) needs { IoProbe } {
+    let samples = IoProbe.sample_processes()
+    m.ingest_samples(samples, now_ns)
+}
+
+/// Normalizes helper process names into group names: strips trailing parenthesized helper role tags
+/// such as " (Renderer)", " (GPU)", " (Plugin)", " (Alerts)", " (Network)", " (Utility)", " (Storage)"
+/// so 28 "Helium Helper (Renderer)" / "Helium Helper (GPU)" processes group into "Helium Helper".
+pub fn normalize_group_name(proc_name: str) -> str {
+    let trimmed = proc_name.trim()
+    if !trimmed.ends_with(")") {
+        return trimmed
+    }
+    let idx: u64 = match try { trimmed.rfind(" (")? } {
+        .Ok(i) => i,
+        .Err(_) => return trimmed,
+    }
+    if idx == 0u64 {
+        return trimmed
+    }
+    let base = trimmed[0..idx]
+    let suffix = trimmed[idx..]
+    if is_helper_role(suffix) || base.ends_with(" Helper") {
+        return base.clone()
+    }
+    trimmed
+}
+
+/// Formats MB/min rate cleanly (for example "0.0 MB/min", "14.2 MB/min").
+pub fn format_mb_per_min(mb_per_min: f64) -> str {
+    let safe = if std.f64.is_finite(mb_per_min) && mb_per_min > 0.0 {
+        mb_per_min
+    } else {
+        0.0
+    }
+    let tenths = (safe * 10.0 + 0.5).to_u64()
+    let whole = tenths / 10u64
+    let frac = tenths % 10u64
+    "${whole}.${frac} MB/min"
+}
+
+priv fn normalize_alert(alert_gb_per_day: f64) -> f64 {
+    if alert_gb_per_day <= 0.0 {
+        DEFAULT_ALERT_GB_PER_DAY
+    } else {
+        alert_gb_per_day
+    }
+}
+
+priv fn is_helper_role(suffix: str) -> bool {
+    suffix == " (Renderer)"
+        || suffix == " (GPU)"
+        || suffix == " (Plugin)"
+        || suffix == " (Alerts)"
+        || suffix == " (Network)"
+        || suffix == " (Utility)"
+        || suffix == " (Storage)"
+        || suffix == " (Audio)"
+        || suffix == " (Cached)"
+}
