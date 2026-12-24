@@ -7,3 +7,18 @@
 *.o
 *.obj
 /bleed
+
+# Build output and packaging
+dist/
+*.app/
+*.dmg
+*.zip
+*.sha256
+*.icns
+*.iconset/
+
+# Tear prototype
+tear/node_modules/
+tear/bun.lock
+tear/app_host
+.tear-failures/

@@ -1,0 +1,64 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release without the leading v (for example 0.1.0)"
+        required: true
+        default: "0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install pinned Blood 0.0.22
+        run: |
+          set -euo pipefail
+          BLOOD_VERSION=0.0.22
+          ARCHIVE="blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
+          BASE_URL="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+          DOWNLOAD="$RUNNER_TEMP/blood-download"
+          mkdir -p "$DOWNLOAD"
+          curl -fsSL -o "$DOWNLOAD/$ARCHIVE" "$BASE_URL/$ARCHIVE"
+          curl -fsSL -o "$DOWNLOAD/SHA256SUMS.txt" "$BASE_URL/SHA256SUMS.txt"
+          (cd "$DOWNLOAD" && grep -F "  ${ARCHIVE}" SHA256SUMS.txt | shasum -a 256 -c -)
+          TOOLCHAIN="$HOME/.blood/toolchains/v${BLOOD_VERSION}"
+          mkdir -p "$TOOLCHAIN" "$HOME/.blood/bin"
+          tar -xzf "$DOWNLOAD/$ARCHIVE" -C "$TOOLCHAIN"
+          ln -sfn "toolchains/v${BLOOD_VERSION}" "$HOME/.blood/default"
+          ln -sfn "../default/blood" "$HOME/.blood/bin/blood"
+          ln -sfn "../default/blood-dev" "$HOME/.blood/bin/blood-dev"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Package Bleed.app
+        env:
+          VERSION_INPUT: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.blood/bin:$PATH"
+          if [ -n "${VERSION_INPUT}" ]; then
+            ./scripts/package-macos.sh "${VERSION_INPUT}"
+          else
+            ./scripts/package-macos.sh "${GITHUB_REF_NAME#v}"
+          fi
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.version != '' && format('v{0}', inputs.version) || github.ref_name }}
+          name: Bleed ${{ inputs.version != '' && format('v{0}', inputs.version) || github.ref_name }}
+          generate_release_notes: true
+          files: |
+            dist/Bleed-*-macos-arm64.dmg
+            dist/Bleed-*-macos-arm64.zip
+            dist/Bleed-*-macos-arm64.sha256

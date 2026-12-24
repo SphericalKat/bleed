@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install pinned Blood 0.0.22
+        run: |
+          set -euo pipefail
+          BLOOD_VERSION=0.0.22
+          ARCHIVE="blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
+          BASE_URL="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+          DOWNLOAD="$RUNNER_TEMP/blood-download"
+          mkdir -p "$DOWNLOAD"
+          curl -fsSL -o "$DOWNLOAD/$ARCHIVE" "$BASE_URL/$ARCHIVE"
+          curl -fsSL -o "$DOWNLOAD/SHA256SUMS.txt" "$BASE_URL/SHA256SUMS.txt"
+          (cd "$DOWNLOAD" && grep -F "  ${ARCHIVE}" SHA256SUMS.txt | shasum -a 256 -c -)
+          TOOLCHAIN="$HOME/.blood/toolchains/v${BLOOD_VERSION}"
+          mkdir -p "$TOOLCHAIN" "$HOME/.blood/bin"
+          tar -xzf "$DOWNLOAD/$ARCHIVE" -C "$TOOLCHAIN"
+          ln -sfn "toolchains/v${BLOOD_VERSION}" "$HOME/.blood/default"
+          ln -sfn "../default/blood" "$HOME/.blood/bin/blood"
+          ln -sfn "../default/blood-dev" "$HOME/.blood/bin/blood-dev"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Check, test, and lint
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood --version
+          blood check
+          blood test
+          blood lint bleed
+
+      - name: Package Bleed.app
+        run: ./scripts/package-macos.sh 0.1.0-ci
+
+      - name: Verify signed bundle
+        run: |
+          codesign --verify --deep --strict --verbose=2 dist/Bleed.app
+          dist/Bleed.app/Contents/MacOS/Bleed --version

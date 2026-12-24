@@ -1,0 +1,242 @@
+namespace bleed
+
+@derive(std.Json)
+struct SnapCell {
+    id: u64
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+    bytes: str
+    is_dir: bool
+    child_count: u64
+}
+
+@derive(std.Json)
+struct Snap {
+    tab: str
+    root: u64
+    tree_root: u64
+    selected: i64
+    hovered: i64
+    tw: f32
+    th: f32
+    root_bytes: str
+    cells: Vec<SnapCell>
+}
+
+// Root (id 0) has children contiguous at indices 1..4:
+//   1 huge dir (1 GB) -> child 5 giant.bin
+//   2 alpha dir (400) -> child 6 a.bin
+//   3 beta dir (200)  -> child 7 b.bin
+//   4 tiny file (1 byte)
+priv fn model_tree() -> DirTree {
+    let nodes: Vec<DirNode> = Vec.with_capacity(8u64)
+    nodes.push(DirNode {
+        id: 0u64, parent: NO_NODE_ID, name: "root", path: "/root",
+        bytes: 1_000_000_000_000_000_601u64, file_count: 4u64, is_dir: true, category: .Other,
+        first_child: 1u64, child_count: 4u64,
+    })
+    nodes.push(DirNode {
+        id: 1u64, parent: 0u64, name: "huge", path: "/root/huge",
+        bytes: 1_000_000_000_000_000_000u64, file_count: 1u64, is_dir: true, category: .Other,
+        first_child: 5u64, child_count: 1u64,
+    })
+    nodes.push(DirNode {
+        id: 2u64, parent: 0u64, name: "alpha", path: "/root/alpha",
+        bytes: 400u64, file_count: 1u64, is_dir: true, category: .Other,
+        first_child: 6u64, child_count: 1u64,
+    })
+    nodes.push(DirNode {
+        id: 3u64, parent: 0u64, name: "beta", path: "/root/beta",
+        bytes: 200u64, file_count: 1u64, is_dir: true, category: .Other,
+        first_child: 7u64, child_count: 1u64,
+    })
+    nodes.push(DirNode {
+        id: 4u64, parent: 0u64, name: "tiny.bin", path: "/root/tiny.bin",
+        bytes: 1u64, file_count: 1u64, is_dir: false, category: .Other,
+        first_child: 0u64, child_count: 0u64,
+    })
+    nodes.push(DirNode {
+        id: 5u64, parent: 1u64, name: "giant.bin", path: "/root/huge/giant.bin",
+        bytes: 1_000_000_000_000_000_000u64, file_count: 1u64, is_dir: false, category: .Other,
+        first_child: 0u64, child_count: 0u64,
+    })
+    nodes.push(DirNode {
+        id: 6u64, parent: 2u64, name: "a.bin", path: "/root/alpha/a.bin",
+        bytes: 400u64, file_count: 1u64, is_dir: false, category: .Other,
+        first_child: 0u64, child_count: 0u64,
+    })
+    nodes.push(DirNode {
+        id: 7u64, parent: 3u64, name: "b.bin", path: "/root/beta/b.bin",
+        bytes: 200u64, file_count: 1u64, is_dir: false, category: .Other,
+        first_child: 0u64, child_count: 0u64,
+    })
+    DirTree { nodes: nodes, root_id: 0u64, skipped_errors: 0u64 }
+}
+
+// Root children: 1 huge dir (1e18) -> child 4 giant.bin, 2 tiny_a (1), 3 tiny_b (1).
+// Total bytes 1e18 + 2 lose the 2 in f64, so the layout must still emit all three children.
+priv fn drop_tree() -> DirTree {
+    let nodes: Vec<DirNode> = Vec.with_capacity(5u64)
+    nodes.push(DirNode {
+        id: 0u64, parent: NO_NODE_ID, name: "root", path: "/root",
+        bytes: 1_000_000_000_000_000_002u64, file_count: 3u64, is_dir: true, category: .Other,
+        first_child: 1u64, child_count: 3u64,
+    })
+    nodes.push(DirNode {
+        id: 1u64, parent: 0u64, name: "huge", path: "/root/huge",
+        bytes: 1_000_000_000_000_000_000u64, file_count: 1u64, is_dir: true, category: .Other,
+        first_child: 4u64, child_count: 1u64,
+    })
+    nodes.push(DirNode {
+        id: 2u64, parent: 0u64, name: "tiny_a.bin", path: "/root/tiny_a.bin",
+        bytes: 1u64, file_count: 1u64, is_dir: false, category: .Other,
+        first_child: 0u64, child_count: 0u64,
+    })
+    nodes.push(DirNode {
+        id: 3u64, parent: 0u64, name: "tiny_b.bin", path: "/root/tiny_b.bin",
+        bytes: 1u64, file_count: 1u64, is_dir: false, category: .Other,
+        first_child: 0u64, child_count: 0u64,
+    })
+    nodes.push(DirNode {
+        id: 4u64, parent: 1u64, name: "giant.bin", path: "/root/huge/giant.bin",
+        bytes: 1_000_000_000_000_000_000u64, file_count: 1u64, is_dir: false, category: .Other,
+        first_child: 0u64, child_count: 0u64,
+    })
+    DirTree { nodes: nodes, root_id: 0u64, skipped_errors: 0u64 }
+}
+
+priv fn fresh_state(variant: str) -> AppState {
+    let report: WriteReport = WriteReport {
+        sample_interval_ms: 100u64,
+        alert_gb_per_day: 5.0,
+        total_bytes_per_sec: 0u64,
+        total_mb_per_min: 0.0,
+        total_session_written_bytes: 0u64,
+        alert_count: 0u64,
+        groups: Vec.new(),
+    }
+    let monitor: WriteMonitor = WriteMonitor.new(5.0)
+    let history: HistoryStore = HistoryStore.new("/tmp/bleed-tear-host.db", DEFAULT_FLUSH_INTERVAL_NS)
+    let tree: DirTree = if variant == "drop" { drop_tree() } else { model_tree() }
+    AppState.new(tree, report, monitor, history)
+}
+
+priv fn num_u64(parts: Vec<str>, i: u64) -> u64 {
+    if i >= parts.len() {
+        return 0u64
+    }
+    std.num.parse_u64(parts[i]) ?? 0u64
+}
+
+priv fn num_f32(parts: Vec<str>, i: u64) -> f32 {
+    if i >= parts.len() {
+        return 0.0
+    }
+    let v: f64 = std.num.parse_f64(parts[i]) ?? 0.0
+    v.to_f32()
+}
+
+priv fn apply_cmd(mut s: AppState, cmd: str) needs { IoProbe, std.sys.Clock, std.sys.Fs } {
+    let parts: Vec<str> = cmd.split(":")
+    if parts.len() == 0u64 {
+        return
+    }
+    let op: str = parts[0]
+    let cmds: ui.Cmds<AppMsg> = ui.Cmds.new<AppMsg>()
+    if op == "hover" && parts.len() >= 5u64 {
+        let ignored: ui.Cmds<AppMsg> = step_app(mut s, .HoverTreemap {
+            x: num_f32(parts, 1u64),
+            y: num_f32(parts, 2u64),
+            w: num_f32(parts, 3u64),
+            h: num_f32(parts, 4u64),
+        }, cmds)
+    } else if op == "click" && parts.len() >= 5u64 {
+        let ignored: ui.Cmds<AppMsg> = step_app(mut s, .ClickTreemap {
+            x: num_f32(parts, 1u64),
+            y: num_f32(parts, 2u64),
+            w: num_f32(parts, 3u64),
+            h: num_f32(parts, 4u64),
+        }, cmds)
+    } else if op == "leave" {
+        let ignored: ui.Cmds<AppMsg> = step_app(mut s, .LeaveTreemap, cmds)
+    } else if op == "up" {
+        let ignored: ui.Cmds<AppMsg> = step_app(mut s, .NavigateUp, cmds)
+    } else if op == "drill" {
+        let ignored: ui.Cmds<AppMsg> = step_app(mut s, .DrillNode(num_u64(parts, 1u64)), cmds)
+    } else if op == "tab" && parts.len() >= 2u64 {
+        if parts[1u64] == "writes" {
+            let ignored: ui.Cmds<AppMsg> = step_app(mut s, .SwitchTab(.Writes), cmds)
+        } else {
+            let ignored: ui.Cmds<AppMsg> = step_app(mut s, .SwitchTab(.Storage), cmds)
+        }
+    }
+}
+
+priv fn snapshot(s: AppState) -> Snap {
+    let cells: Vec<SnapCell> = Vec.with_capacity(s.cells.len())
+    let i: u64 = 0u64
+    while i < s.cells.len() {
+        let c: TreemapCell = s.cells[i]
+        let child_count: u64 = match s.tree.node_view(c.node_id) {
+            .Some(n) => n.child_count,
+            .None => 0u64,
+        }
+        cells.push(SnapCell {
+            id: c.node_id,
+            x: c.rect.x,
+            y: c.rect.y,
+            w: c.rect.w,
+            h: c.rect.h,
+            bytes: "${c.bytes}",
+            is_dir: c.is_dir,
+            child_count: child_count,
+        })
+        i = i + 1u64
+    }
+    let selected: i64 = match s.selected_node {
+        .Some(id) => id.to_i64(),
+        .None => -1i64,
+    }
+    let hovered: i64 = match s.hovered_node {
+        .Some(id) => id.to_i64(),
+        .None => -1i64,
+    }
+    let root_bytes: u64 = match s.tree.node_view(s.current_root_id) {
+        .Some(n) => n.bytes,
+        .None => 0u64,
+    }
+    Snap {
+        tab: if s.tab is .Writes { "writes" } else { "storage" },
+        root: s.current_root_id,
+        tree_root: s.tree.root_id,
+        selected: selected,
+        hovered: hovered,
+        tw: s.treemap_w,
+        th: s.treemap_h,
+        root_bytes: "${root_bytes}",
+        cells: cells,
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, IoShimSys, LiveIoProbe } {
+        let args: Vec<str> = std.os.args()
+        let script: str = if args.len() > 0u64 { args[0].clone() } else { "".clone() }
+        let variant: str = if args.len() > 1u64 { args[1].clone() } else { "model".clone() }
+        let s: AppState = fresh_state(variant)
+        for cmd in script.split(";") {
+            if !cmd.is_empty() {
+                apply_cmd(mut s, cmd)
+            }
+        }
+        let snap: Snap = snapshot(s)
+        let encoded: str = std.json.encode(snap)
+        let bytes: Vec<u8> = std.bytes.of_str("${encoded}\n")
+        try {
+            std.sys.Stdio.write_out(bytes.view_of())?
+        } catch { std.sys.IoError { .. } => return 1u8 }
+        0u8
+    }
+}
