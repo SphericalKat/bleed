@@ -1,0 +1,308 @@
+namespace bleed
+
+@derive(Copy, Eq)
+priv enum TreemapMsg { Noop }
+
+@derive(Copy)
+priv struct TreemapDemo {
+    bounds: TreemapRect
+    hovered: Option<u64>
+}
+
+priv fn treemap_leaf_node(
+    id: u64,
+    parent: u64,
+    name: str,
+    bytes: u64,
+    category: StorageCategory,
+) -> DirNode {
+    DirNode {
+        id: id,
+        parent: parent,
+        name: name.clone(),
+        path: "/${name}",
+        bytes: bytes,
+        file_count: 1u64,
+        is_dir: false,
+        category: category,
+        first_child: 0u64,
+        child_count: 0u64,
+    }
+}
+
+priv fn treemap_tree_from_weights(weights: [u64]) -> DirTree {
+    let total: u64 = 0u64
+    for weight in weights {
+        total = total.saturating_add(weight)
+    }
+    let nodes: Vec<DirNode> = Vec.with_capacity(weights.len() + 1u64)
+    nodes.push(DirNode {
+        id: 0u64,
+        parent: NO_NODE_ID,
+        name: "root",
+        path: "/root",
+        bytes: total,
+        file_count: weights.len(),
+        is_dir: true,
+        category: .Other,
+        first_child: 1u64,
+        child_count: weights.len(),
+    })
+    let i: u64 = 0u64
+    while i < weights.len() {
+        let category: StorageCategory = match i % 6u64 {
+            0u64 => .AppSupport,
+            1u64 => .Caches,
+            2u64 => .DevArtifacts,
+            3u64 => .SystemAndVms,
+            4u64 => .Media,
+            _ => .Other,
+        }
+        nodes.push(treemap_leaf_node(
+            i + 1u64,
+            0u64,
+            "item-${i}",
+            weights[i],
+            category,
+        ))
+        i = i + 1u64
+    }
+    DirTree { nodes: nodes, root_id: 0u64, skipped_errors: 0u64 }
+}
+
+priv fn treemap_check_layout(
+    tree: DirTree,
+    bounds: TreemapRect,
+    max_rects: u64,
+    expected_cells: u64,
+    expected_bytes: u64,
+) {
+    let cells: Vec<TreemapCell> = layout_treemap(tree, tree.root_id, bounds, max_rects)
+    assert cells.len() == expected_cells
+    let total_area: f64 = 0.0
+    let total_bytes: u64 = 0u64
+    for cell in cells {
+        let r: TreemapRect = cell.rect
+        assert r.w > 0.0 && r.h > 0.0
+        assert r.x >= bounds.x - 0.001
+        assert r.y >= bounds.y - 0.001
+        assert r.x + r.w <= bounds.x + bounds.w + 0.01
+        assert r.y + r.h <= bounds.y + bounds.h + 0.01
+        total_area = total_area + r.w.to_f64() * r.h.to_f64()
+        total_bytes = total_bytes.saturating_add(cell.bytes)
+        let cx: f32 = r.x + r.w * 0.5
+        let cy: f32 = r.y + r.h * 0.5
+        assert hit_test(cells.view_of(), cx, cy) == .Some(cell.node_id)
+    }
+    let expected_area: f64 = bounds.w.to_f64() * bounds.h.to_f64()
+    assert std.f64.abs(total_area - expected_area) <= 0.5
+    assert total_bytes == expected_bytes
+}
+
+priv fn treemap_child_id(tree: DirTree, parent_id: u64, name: str) -> u64 {
+    let items: Vec<TopItem> = tree.top_children(parent_id, 1000u64)
+    let found = for item in items {
+        if item.name == name {
+            break item.node_id
+        }
+    } else {
+        NO_NODE_ID
+    }
+    found
+}
+
+test "squarified layout conserves area, stays inside bounds, and centers hit-test to their own cell" {
+    let equal: [u64] = [100u64, 100u64, 100u64, 100u64, 100u64, 100u64, 100u64, 100u64]
+    let equal_tree: DirTree = treemap_tree_from_weights(equal)
+    treemap_check_layout(
+        equal_tree,
+        TreemapRect { x: 10.0, y: 20.0, w: 400.0, h: 300.0 },
+        100u64,
+        8u64,
+        800u64,
+    )
+
+    let pareto: [u64] = [600u64, 300u64, 150u64, 80u64, 40u64, 20u64, 10u64]
+    let pareto_tree: DirTree = treemap_tree_from_weights(pareto)
+    treemap_check_layout(
+        pareto_tree,
+        TreemapRect { x: 5.0, y: 7.0, w: 500.0, h: 350.0 },
+        100u64,
+        7u64,
+        1200u64,
+    )
+
+    let weights: Vec<u64> = Vec.with_capacity(50u64)
+    let all_bytes: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 50u64 {
+        let weight: u64 = 5000u64 - i * 95u64
+        weights.push(weight)
+        all_bytes = all_bytes.saturating_add(weight)
+        i = i + 1u64
+    }
+    let tail_bytes: u64 = 0u64
+    let j: u64 = 11u64
+    while j < 50u64 {
+        tail_bytes = tail_bytes.saturating_add(weights[j])
+        j = j + 1u64
+    }
+    let many_tree: DirTree = treemap_tree_from_weights(weights.view_of())
+    let many_bounds: TreemapRect = TreemapRect { x: 0.0, y: 0.0, w: 800.0, h: 500.0 }
+    treemap_check_layout(many_tree, many_bounds, 12u64, 12u64, all_bytes)
+    let capped: Vec<TreemapCell> = layout_treemap(many_tree, many_tree.root_id, many_bounds, 12u64)
+    assert capped[11u64].node_id == 12u64
+    assert capped[11u64].bytes == tail_bytes
+}
+
+test "squarified layout keeps skewed Bruls-Huizing-van Wijk weights under aspect ratio 3" {
+    let weights: [u64] = [6u64, 6u64, 4u64, 3u64, 2u64, 2u64, 1u64]
+    let tree: DirTree = treemap_tree_from_weights(weights)
+    let cells: Vec<TreemapCell> = layout_treemap(
+        tree,
+        tree.root_id,
+        TreemapRect { x: 0.0, y: 0.0, w: 600.0, h: 400.0 },
+        16u64,
+    )
+    assert cells.len() == 7u64
+    for cell in cells {
+        let r: TreemapRect = cell.rect
+        let ratio: f32 = std.f32.max(r.w / r.h, r.h / r.w)
+        assert ratio < 3.0
+    }
+}
+
+test "hit test and layout guard empty cells, outside points, zero bytes, invalid bounds, and single files" {
+    let empty_cells: Vec<TreemapCell> = Vec.new()
+    assert hit_test(empty_cells.view_of(), 1.0, 1.0) == .None
+
+    let weights: [u64] = [100u64, 50u64, 25u64, 25u64]
+    let tree: DirTree = treemap_tree_from_weights(weights)
+    let bounds: TreemapRect = TreemapRect { x: 10.0, y: 20.0, w: 400.0, h: 300.0 }
+    let cells: Vec<TreemapCell> = layout_treemap(tree, tree.root_id, bounds, 10u64)
+    assert cells.len() == 4u64
+    assert hit_test(cells.view_of(), 0.0, 0.0) == .None
+    assert hit_test(cells.view_of(), 500.0, 500.0) == .None
+    assert hit_test(cells.view_of(), bounds.x + bounds.w, bounds.y) == .None
+    assert hit_test(cells.view_of(), bounds.x, bounds.y) == .Some(1u64)
+
+    let zero_tree: DirTree = treemap_tree_from_weights([0u64, 0u64])
+    assert layout_treemap(zero_tree, zero_tree.root_id, bounds, 10u64).len() == 0u64
+    assert layout_treemap(tree, tree.root_id, TreemapRect { x: 0.0, y: 0.0, w: 0.0, h: 100.0 }, 10u64).len() == 0u64
+    assert layout_treemap(tree, tree.root_id, TreemapRect { x: 0.0, y: 0.0, w: 100.0, h: -1.0 }, 10u64).len() == 0u64
+    assert layout_treemap(tree, tree.root_id, TreemapRect { x: 0.0, y: 0.0, w: std.f32.NAN, h: 100.0 }, 10u64).len() == 0u64
+    assert layout_treemap(tree, tree.root_id, TreemapRect { x: 0.0, y: 0.0, w: 100.0, h: std.f32.INFINITY }, 10u64).len() == 0u64
+    assert layout_treemap(tree, tree.root_id, bounds, 0u64).len() == 0u64
+    assert layout_treemap(tree, 999u64, bounds, 10u64).len() == 0u64
+
+    let file_nodes: Vec<DirNode> = Vec.with_capacity(1u64)
+    file_nodes.push(treemap_leaf_node(0u64, NO_NODE_ID, "movie.mp4", 500u64, .Media))
+    let file_tree: DirTree = DirTree { nodes: file_nodes, root_id: 0u64, skipped_errors: 0u64 }
+    let single: Vec<TreemapCell> = layout_treemap(file_tree, 0u64, bounds, 10u64)
+    assert single.len() == 1u64
+    assert single[0u64].node_id == 0u64
+    assert single[0u64].bytes == 500u64
+    assert single[0u64].category == .Media
+    assert single[0u64].depth == 0u32
+    assert !single[0u64].is_dir
+    assert single[0u64].rect == bounds
+}
+
+test "breadcrumbs walk a scanned temp tree from root to depth-three leaf" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bleed-treemap-crumb")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        std.sys.Fs.make_dir_all(std.path.join(root, "a/b"))?
+        std.sys.write_text(std.path.join(root, "a/b/leaf.bin"), "0123456789")?
+
+        let tree: DirTree = scan_directory(root)?
+        let a_id: u64 = treemap_child_id(tree, tree.root_id, "a")
+        let b_id: u64 = treemap_child_id(tree, a_id, "b")
+        let leaf_id: u64 = treemap_child_id(tree, b_id, "leaf.bin")
+        assert a_id != NO_NODE_ID && b_id != NO_NODE_ID && leaf_id != NO_NODE_ID
+
+        let trail: Vec<BreadcrumbItem> = breadcrumb_path(tree, leaf_id)
+        assert trail.len() == 4u64
+        assert trail[0u64].node_id == tree.root_id
+        assert trail[1u64].node_id == a_id && trail[1u64].name == "a"
+        assert trail[2u64].node_id == b_id && trail[2u64].name == "b"
+        assert trail[3u64].node_id == leaf_id && trail[3u64].name == "leaf.bin"
+        match tree.node_view(tree.root_id) {
+            .Some(root_node) => assert trail[0u64].name == root_node.name,
+            .None => assert false,
+        }
+
+        let root_trail: Vec<BreadcrumbItem> = breadcrumb_path(tree, tree.root_id)
+        assert root_trail.len() == 1u64 && root_trail[0u64].node_id == tree.root_id
+        assert breadcrumb_path(tree, 9999u64).len() == 0u64
+        assert breadcrumb_path(tree, NO_NODE_ID).len() == 0u64
+
+        let bounds: TreemapRect = TreemapRect { x: 0.0, y: 0.0, w: 300.0, h: 200.0 }
+        let cells: Vec<TreemapCell> = layout_treemap(tree, tree.root_id, bounds, 10u64)
+        assert cells.len() == 1u64
+        assert cells[0u64].node_id == a_id
+        assert cells[0u64].bytes == 10u64
+        assert cells[0u64].is_dir
+    }
+}
+
+test "category colors match the palette and stay distinct" {
+    let app: ui.Color = category_color(.AppSupport)
+    let caches: ui.Color = category_color(.Caches)
+    let dev: ui.Color = category_color(.DevArtifacts)
+    let sys: ui.Color = category_color(.SystemAndVms)
+    let media: ui.Color = category_color(.Media)
+    let other: ui.Color = category_color(.Other)
+    assert app == ui.Color.from_rgb(0x3B82F6u32, 1.0)
+    assert caches == ui.Color.from_rgb(0xF59E0Bu32, 1.0)
+    assert dev == ui.Color.from_rgb(0x8B5CF6u32, 1.0)
+    assert sys == ui.Color.from_rgb(0xEF4444u32, 1.0)
+    assert media == ui.Color.from_rgb(0x10B981u32, 1.0)
+    assert other == ui.Color.from_rgb(0x64748Bu32, 1.0)
+    assert app != caches && app != dev && app != sys && app != media && app != other
+    assert caches != dev && caches != sys && caches != media && caches != other
+    assert dev != sys && dev != media && dev != other
+    assert sys != media && sys != other
+    assert media != other
+}
+
+test "triangle mesh emits two triangles per cell, two extra for large hover, and draws through headless Scene" {
+    let weights: [u64] = [600u64, 300u64, 150u64, 80u64, 40u64, 20u64, 10u64]
+    let tree: DirTree = treemap_tree_from_weights(weights)
+    let bounds: TreemapRect = TreemapRect { x: 0.0, y: 0.0, w: 600.0, h: 400.0 }
+    let cells: Vec<TreemapCell> = layout_treemap(tree, tree.root_id, bounds, 16u64)
+    assert cells.len() == 7u64
+
+    let plain: Vec<ui.engine.TriInst> = build_treemap_tris(cells.view_of(), .None, 1.0)
+    assert plain.len() == 14u64
+    let hovered: Vec<ui.engine.TriInst> = build_treemap_tris(cells.view_of(), .Some(cells[0u64].node_id), 1.0)
+    assert hovered.len() == 16u64
+
+    let tiny: [TreemapCell; 1] = [TreemapCell {
+        node_id: 9u64,
+        rect: TreemapRect { x: 0.0, y: 0.0, w: 4.0, h: 4.0 },
+        bytes: 1u64,
+        category: .Other,
+        depth: 1u32,
+        is_dir: false,
+    }]
+    assert build_treemap_tris(tiny, .Some(9u64), 1.0).len() == 2u64
+
+    let app: TreemapDemo = TreemapDemo { bounds: bounds, hovered: .None }
+    let scene = ui.Scene.open<TreemapMsg>(64u64, 600.0, 400.0)
+    let sh = ui.FakeShell {}
+    scene.prefer(.Instant)
+    let _ = scene.step_with(app, mut sh, ui.OutlineText {}, treemap_draw)
+    assert scene.slab.shown.tris.len() == plain.len()
+}
+
+priv fn treemap_draw(s: TreemapDemo, mut v: ui.View<TreemapMsg>) {
+    let weights: [u64] = [600u64, 300u64, 150u64, 80u64, 40u64, 20u64, 10u64]
+    let tree: DirTree = treemap_tree_from_weights(weights)
+    let cells: Vec<TreemapCell> = layout_treemap(tree, tree.root_id, s.bounds, 16u64)
+    let tris: Vec<ui.engine.TriInst> = build_treemap_tris(cells.view_of(), s.hovered, 1.0)
+    v.col("root", ui.Box { w: .Fixed(600.0), h: .Fixed(400.0) }, |mut v| {
+        v.tris(tris.view_of())
+    })
+}
