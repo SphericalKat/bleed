@@ -24,6 +24,7 @@ pub enum AppMsg {
     ClickTreemap { x: f32, y: f32, w: f32, h: f32 }
     LeaveTreemap
     RefreshWrites
+    StartLive
     SampleWritesTick
     AdjustAlertGb(i64)
     ToggleGroupExpand(str)
@@ -46,6 +47,7 @@ pub struct AppState {
     pub history: HistoryStore
     pub expanded_groups: Set<str>
     pub status: str
+    pub live_polling: bool = false
 }
 
 pub fn AppState.new(
@@ -76,6 +78,7 @@ pub fn AppState.new(
         history: history.clone(),
         expanded_groups: Set.new<str>(),
         status: "",
+        live_polling: false,
     }
 }
 
@@ -93,9 +96,13 @@ pub fn draw_app(s: AppState, mut v: ui.View<AppMsg>) {
             v.key(.Char { ch: 113u32 }, ui.Mods {}, .Quit)
             v.key(.Char { ch: 49u32 }, ui.Mods {}, .SwitchTab(.Storage))
             v.key(.Char { ch: 50u32 }, ui.Mods {}, .SwitchTab(.Writes))
-            v.key(.Backspace, ui.Mods {}, .NavigateUp)
-            v.key(.Escape, ui.Mods {}, .NavigateUp)
-            v.key(.Char { ch: 114u32 }, ui.Mods {}, .RefreshWrites)
+            if s.tab is .Storage {
+                v.key(.Backspace, ui.Mods {}, .NavigateUp)
+                v.key(.Escape, ui.Mods {}, .NavigateUp)
+            }
+            if s.tab is .Writes {
+                v.key(.Char { ch: 114u32 }, ui.Mods {}, .RefreshWrites)
+            }
             draw_top_bar(s, mut v, theme)
             match s.tab {
                 .Storage => draw_storage_tab(s, mut v, theme),
@@ -138,9 +145,18 @@ pub fn step_app(
         },
         .LeaveTreemap => s.hovered_node = .None,
         .RefreshWrites => sample_writes(mut s),
+        .StartLive => {
+            if !s.live_polling {
+                s.live_polling = true
+                sample_writes(mut s)
+                cmds.after(std.time.seconds(2), .SampleWritesTick)
+            }
+        },
         .SampleWritesTick => {
             sample_writes(mut s)
-            cmds.after(std.time.seconds(2), .SampleWritesTick)
+            if s.live_polling {
+                cmds.after(std.time.seconds(2), .SampleWritesTick)
+            }
         },
         .AdjustAlertGb(delta) => {
             let next: f64 = std.num.clamp(
@@ -149,6 +165,17 @@ pub fn step_app(
                 MAX_ALERT_GB,
             )
             s.monitor.set_alert_gb_per_day(next)
+            s.report.alert_gb_per_day = next
+            let alert_count: u64 = 0u64
+            for g in mut s.report.groups {
+                let exceeds: bool = g.projected_gb_per_day >= next
+                    || (g.daily_written_bytes.to_f64() / BYTES_PER_GB_F64) >= next
+                g.exceeds_alert = exceeds
+                if exceeds {
+                    alert_count += 1u64
+                }
+            }
+            s.report.alert_count = alert_count
             s.status = "Alert threshold set to ${format_alert_gb(next)} GB/day"
         },
         .ToggleGroupExpand(name) => {
@@ -164,6 +191,31 @@ pub fn step_app(
     cmds
 }
 
+@inline
+pub fn launch_bleed_gui(
+    dir: str,
+) -> u8 needs { ui.WindowHost, IoProbe, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let tree: DirTree = try {
+        scan_directory(dir)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("Could not scan ${dir}. Check that the path exists and is readable.")
+            return 1u8
+        },
+    }
+    let day: str = day_key_from_timestamp(std.sys.Clock.wall())
+    let history: HistoryStore = HistoryStore.new(default_history_db_path(), DEFAULT_FLUSH_INTERVAL_NS)
+    let baselines: Map<str, u64> = load_baselines(history, day)
+    let monitor: WriteMonitor = WriteMonitor.new(DEFAULT_ALERT_GB_PER_DAY)
+    monitor.set_daily_baselines(baselines)
+    let (_, _) = monitor.sample_now(std.sys.Clock.now())
+    std.sys.Clock.sleep(std.time.millis(100))
+    let (report, deltas) = monitor.sample_now(std.sys.Clock.now())
+    history.record_deltas(day, deltas)
+    let state: AppState = AppState.new(tree, report, monitor, history)
+    run_desktop_window(move state)
+}
+
 @inline(always)
 pub fn run_desktop_window(
     move state: AppState,
@@ -172,8 +224,6 @@ pub fn run_desktop_window(
 }
 
 priv fn draw_top_bar(s: AppState, mut v: ui.View<AppMsg>, theme: ui.Theme) {
-    let title_st = v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_BOLD), color: .Some(theme.text) })
-    let meta_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(theme.muted) })
     v.row(
         "top_bar",
         ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween },
@@ -182,8 +232,8 @@ priv fn draw_top_bar(s: AppState, mut v: ui.View<AppMsg>, theme: ui.Theme) {
                 "brand",
                 ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center },
                 |mut v| {
-                    v.text("title", "Bleed", title_st)
-                    v.text("root_info", "${s.summary.root_path}  ${format_bytes(s.summary.total_bytes)}", meta_st)
+                    v.text("title", "Bleed", v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_BOLD), color: .Some(theme.text) }))
+                    v.text("root_info", "${s.summary.root_path}  ${format_bytes(s.summary.total_bytes)}", v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(theme.muted) }))
                 },
             )
             v.row(
@@ -222,7 +272,6 @@ priv fn draw_top_bar(s: AppState, mut v: ui.View<AppMsg>, theme: ui.Theme) {
 }
 
 priv fn draw_storage_tab(s: AppState, mut v: ui.View<AppMsg>, theme: ui.Theme) {
-    let body_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(theme.text) })
     let muted_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(theme.muted) })
     let current_bytes: u64 = match s.tree.node_view(s.current_root_id) {
         .Some(node) => node.bytes,
@@ -254,7 +303,7 @@ priv fn draw_storage_tab(s: AppState, mut v: ui.View<AppMsg>, theme: ui.Theme) {
                             }
                         },
                     )
-                    v.text("current_size", format_bytes(current_bytes), body_st)
+                    v.text("current_size", format_bytes(current_bytes), v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(theme.text) }))
                     v.text("nav_hint", "Click a folder to open it. Press Backspace to go up.", muted_st)
                 },
             )
@@ -363,56 +412,60 @@ priv fn draw_sidebar(s: AppState, mut v: ui.View<AppMsg>, theme: ui.Theme) {
         },
         |mut v| {
             v.text("categories_title", "Categories", heading_st)
-            for i in 0..s.summary.categories.len() {
-                let cat = s.summary.categories[i]
-                v.row_ix(
-                    i,
-                    ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center },
-                    |mut v| {
-                        v.rect(
-                            "swatch",
-                            ui.Box {
-                                w: .Fixed { pt: 10.0 },
-                                h: .Fixed { pt: 10.0 },
-                                style: v.style(ui.Style { bg: .Some(category_color(cat.category)), radius: 2.0 }),
-                            },
-                        )
-                        v.text("cat_label", cat.label, body_st)
-                        v.text("cat_bytes", format_bytes(cat.bytes), mono_st)
-                        v.text("cat_pct", format_percent(cat.bytes, total_bytes), muted_st)
-                    },
-                )
-            }
+            v.col("categories_list", ui.Box { gap: 4.0 }, |mut v| {
+                for i in 0..s.summary.categories.len() {
+                    let cat = s.summary.categories[i]
+                    v.row_ix(
+                        i,
+                        ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center },
+                        |mut v| {
+                            v.rect(
+                                "swatch",
+                                ui.Box {
+                                    w: .Fixed { pt: 10.0 },
+                                    h: .Fixed { pt: 10.0 },
+                                    style: v.style(ui.Style { bg: .Some(category_color(cat.category)), radius: 2.0 }),
+                                },
+                            )
+                            v.text("cat_label", cat.label, body_st)
+                            v.text("cat_bytes", format_bytes(cat.bytes), mono_st)
+                            v.text("cat_pct", format_percent(cat.bytes, total_bytes), muted_st)
+                        },
+                    )
+                }
+            })
             v.text("largest_title", "Largest in folder", heading_st)
             if items.len() == 0u64 {
                 v.text("largest_empty", "No items in this folder.", muted_st)
             }
-            for j in 0..items.len() {
-                let item = items[j]
-                let kind: str = if item.is_dir { "Folder" } else { "File" }
-                v.row_ix(
-                    j,
-                    ui.Box {
-                        w: .Fill,
-                        h: .Hug,
-                        gap: 6.0,
-                        align: .Center,
-                        style: v.style(ui.Style {
-                            bg: .Some(theme.bg),
-                            hover_bg: .Some(theme.border),
-                            pressed_bg: .Some(theme.border),
-                            radius: 4.0,
-                            pad: ui.Insets.xy(6.0, 4.0),
-                        }),
-                    },
-                    |mut v| {
-                        v.text("item_name", "${kind} ${item.name}", body_st)
-                        v.text("item_bytes", format_bytes(item.bytes), mono_st)
-                        v.text("item_cat", item.category.label(), muted_st)
-                    },
-                )
-                v.on_click(.DrillNode(item.node_id))
-            }
+            v.col("largest_list", ui.Box { gap: 4.0 }, |mut v| {
+                for j in 0..items.len() {
+                    let item = items[j]
+                    let kind: str = if item.is_dir { "Folder" } else { "File" }
+                    v.row_ix(
+                        j,
+                        ui.Box {
+                            w: .Fill,
+                            h: .Hug,
+                            gap: 6.0,
+                            align: .Center,
+                            style: v.style(ui.Style {
+                                bg: .Some(theme.bg),
+                                hover_bg: .Some(theme.border),
+                                pressed_bg: .Some(theme.border),
+                                radius: 4.0,
+                                pad: ui.Insets.xy(6.0, 4.0),
+                            }),
+                        },
+                        |mut v| {
+                            v.text("item_name", "${kind} ${item.name}", body_st)
+                            v.text("item_bytes", format_bytes(item.bytes), mono_st)
+                            v.text("item_cat", item.category.label(), muted_st)
+                        },
+                    )
+                    v.on_click(.DrillNode(item.node_id))
+                }
+            })
         },
     )
 }
@@ -443,7 +496,11 @@ priv fn draw_writes_tab(s: AppState, mut v: ui.View<AppMsg>, theme: ui.Theme) {
                     v.text("alert_threshold", "Alert at ${format_alert_gb(s.monitor.alert_gb_per_day())} GB/day", body_st)
                     v.button("alert_up", "+1 GB", .AdjustAlertGb(1i64))
                     v.button("refresh", "Refresh", .RefreshWrites)
-                    v.button("live", "Start live", .SampleWritesTick)
+                    if s.live_polling {
+                        v.text("live_status", "Live every 2s", muted_st)
+                    } else {
+                        v.button("live", "Start live", .StartLive)
+                    }
                     v.button("save_history", "Save history", .FlushHistory)
                     if !s.status.is_empty() {
                         v.text("status", s.status, muted_st)

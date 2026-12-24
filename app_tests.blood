@@ -152,6 +152,20 @@ test "storage tab draws treemap triangles, drills into a directory on click, sel
         assert s.cells.len() == 2u64
 
         let _ = w.step_with(s, mut sh, text, draw_app)
+        let largest_row = ui.key("app")
+            .child("storage_tab")
+            .child("storage_body")
+            .child("sidebar")
+            .child("largest_list")
+            .index(0u64)
+        assert w.slab.shown.find(largest_row) is .Some(_)
+        w.input_with(mut s, ui.Input.Activate { id: largest_row }, draw_app, step_app)
+        assert s.current_root_id == 1u64
+        assert s.selected_node == .None
+        assert s.cells.len() == 1u64
+        assert s.cells[0u64].node_id == 3u64
+
+        let _ = w.step_with(s, mut sh, text, draw_app)
         assert w.slab.shown.tris.len() > 0u64
     }
 }
@@ -195,11 +209,17 @@ test "writes tab switches by button, flags heavy writers, clears alerts at a hig
         assert s.report.groups[0u64].proc_count == 2u64
         assert s.report.groups[0u64].exceeds_alert
 
+        for i in 0..s.report.groups.len() {
+            s.report.groups[i].projected_gb_per_day = 10.0
+            s.report.groups[i].daily_written_bytes = 2_000_000_000u64
+            s.report.groups[i].exceeds_alert = true
+        }
+        s.report.alert_count = s.report.groups.len()
         provide { AppFixedIoProbe(batch1) } {
             step_app(mut s, .AdjustAlertGb(50i64), ui.Cmds.new<AppMsg>())
-            assert s.monitor.alert_gb_per_day() == 55.0
-            step_app(mut s, .RefreshWrites, ui.Cmds.new<AppMsg>())
         }
+        assert s.monitor.alert_gb_per_day() == 55.0
+        assert s.report.alert_gb_per_day == 55.0
         assert s.report.alert_count == 0u64
         assert !s.report.groups[0u64].exceeds_alert
 
@@ -246,28 +266,27 @@ test "parse_cli covers GUI, scan, writes, help, version, and rejects unknown fla
     }
     match parse_cli(["scan", "/var", "--top", "5", "--json"]) {
         .Ok(cmd) => match cmd {
-            .Scan { dir, top, json, max_depth } => {
+            .Scan { dir, top, json } => {
                 assert dir == "/var"
                 assert top == 5u64
                 assert json
-                assert max_depth == 0u64
             },
             _ => assert false,
         },
         .Err(_) => assert false,
     }
-    match parse_cli(["scan", "--max-depth", "3"]) {
+    match parse_cli(["scan"]) {
         .Ok(cmd) => match cmd {
-            .Scan { dir, top, json, max_depth } => {
+            .Scan { dir, top, json } => {
                 assert dir == "."
                 assert top == 10u64
                 assert !json
-                assert max_depth == 3u64
             },
             _ => assert false,
         },
         .Err(_) => assert false,
     }
+    assert parse_cli(["scan", "--max-depth", "3"]).is_err()
     match parse_cli(["writes", "--once", "--alert-gb", "2.5", "--json"]) {
         .Ok(cmd) => match cmd {
             .Writes { once, interval_sec, interval_explicit, alert_gb, json } => {

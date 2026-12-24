@@ -2,7 +2,7 @@ namespace bleed
 
 priv const VERSION_TEXT: str = "bleed 0.1.0\n"
 
-priv const HELP_TEXT: str = "Bleed storage inspector and SSD write monitor.\n\nUsage:\n  bleed [DIR]                                  Open the desktop window for DIR (default: .)\n  bleed scan [DIR] [--top N] [--json] [--max-depth N]\n                                               Scan DIR and print a storage summary\n  bleed writes [--once] [--interval SEC] [--alert-gb F] [--json]\n                                               Show per-process disk writes\n  bleed --help | -h                            Show this help\n  bleed --version | -V                         Show the version\n\nOptions:\n  --top N         Number of largest files to list (default: 10)\n  --max-depth N   Limit scan depth (default: 0, no limit)\n  --once          Take one write sample and exit\n  --interval SEC  Seconds between write samples (default: 2)\n  --alert-gb F    Daily write alert threshold in GB (default: 5)\n  --json          Print machine-readable JSON\n\nBleed is read-only and never deletes files.\n"
+priv const HELP_TEXT: str = "Bleed storage inspector and SSD write monitor.\n\nUsage:\n  bleed [DIR]                                  Open the desktop window for DIR (default: .)\n  bleed scan [DIR] [--top N] [--json]\n                                               Scan DIR and print a storage summary\n  bleed writes [--once] [--interval SEC] [--alert-gb F] [--json]\n                                               Show per-process disk writes\n  bleed --help | -h                            Show this help\n  bleed --version | -V                         Show the version\n\nOptions:\n  --top N         Number of largest files to list (default: 10)\n  --once          Take one write sample and exit\n  --interval SEC  Seconds between write samples (default: 2)\n  --alert-gb F    Daily write alert threshold in GB (default: 5)\n  --json          Print machine-readable JSON\n\nBleed is read-only and never deletes files.\n"
 
 @derive(Eq, Show, Copy)
 priv enum WriteOutput {
@@ -14,7 +14,7 @@ priv enum WriteOutput {
 @derive(Eq, Show)
 pub enum CliCommand {
     Gui { dir: str }
-    Scan { dir: str, top: u64, json: bool, max_depth: u64 }
+    Scan { dir: str, top: u64, json: bool }
     Writes { once: bool, interval_sec: u64, interval_explicit: bool, alert_gb: f64, json: bool }
     Help
     Version
@@ -64,7 +64,6 @@ priv fn parse_scan_args(args: [str]) -> Result<CliCommand, str> {
     let dir_set: bool = false
     let top: u64 = 10u64
     let json: bool = false
-    let max_depth: u64 = 0u64
     let i: u64 = 1u64
     while i < args.len() {
         let arg = args[i]
@@ -85,18 +84,6 @@ priv fn parse_scan_args(args: [str]) -> Result<CliCommand, str> {
             i = i + 2u64
             continue
         }
-        if arg == "--max-depth" {
-            let value: str = match flag_value(args, i, "--max-depth") {
-                .Ok(v) => v,
-                .Err(message) => return .Err(message),
-            }
-            match parse_u64_value(value) {
-                .Some(n) => max_depth = n,
-                .None => return .Err("--max-depth expects a whole number."),
-            }
-            i = i + 2u64
-            continue
-        }
         if arg.starts_with("-") {
             return .Err("Unknown option: ${arg}. Run bleed --help for usage.")
         }
@@ -107,7 +94,7 @@ priv fn parse_scan_args(args: [str]) -> Result<CliCommand, str> {
         dir_set = true
         i = i + 1u64
     }
-    .Ok(.Scan { dir: dir, top: top, json: json, max_depth: max_depth })
+    .Ok(.Scan { dir: dir, top: top, json: json })
 }
 
 priv fn parse_writes_args(args: [str]) -> Result<CliCommand, str> {
@@ -203,45 +190,17 @@ priv fn run_cli(
         .Version => {
             if write_stdout(VERSION_TEXT) { 0u8 } else { 1u8 }
         },
-        .Gui { dir } => run_gui(dir),
-        .Scan { dir, top, json, max_depth } => run_scan(dir, top, json, max_depth),
+        .Gui { dir } => launch_bleed_gui(dir),
+        .Scan { dir, top, json } => run_scan(dir, top, json),
         .Writes { once, interval_sec, interval_explicit, alert_gb, json } => {
             run_writes(once, interval_sec, interval_explicit, alert_gb, json)
         },
     }
 }
 
-priv fn run_gui(
-    dir: str,
-) -> u8 needs { ui.WindowHost, IoProbe, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+priv fn run_scan(dir: str, top: u64, json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let tree: DirTree = try {
         scan_directory(dir)?
-    } catch {
-        std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("Could not scan ${dir}. Check that the path exists and is readable.")
-            return 1u8
-        },
-    }
-    let day: str = day_key_from_timestamp(std.sys.Clock.wall())
-    let history: HistoryStore = HistoryStore.new(default_history_db_path(), DEFAULT_FLUSH_INTERVAL_NS)
-    let baselines: Map<str, u64> = load_baselines(history, day)
-    let monitor: WriteMonitor = WriteMonitor.new(DEFAULT_ALERT_GB_PER_DAY)
-    monitor.set_daily_baselines(baselines)
-    let (_, _) = monitor.sample_now(std.sys.Clock.now())
-    std.sys.Clock.sleep(std.time.millis(100))
-    let (report, deltas) = monitor.sample_now(std.sys.Clock.now())
-    history.record_deltas(day, deltas)
-    let state: AppState = AppState.new(tree, report, monitor, history)
-    run_desktop_window(move state)
-}
-
-priv fn run_scan(dir: str, top: u64, json: bool, max_depth: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let tree: DirTree = try {
-        if max_depth > 0u64 {
-            scan_directory_with(dir, ScanOptions { max_depth: max_depth })?
-        } else {
-            scan_directory(dir)?
-        }
     } catch {
         std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("Could not scan ${dir}. Check that the path exists and is readable.")
@@ -329,7 +288,7 @@ priv fn run_writes(
         }
         match flush_result {
             .Ok(true) => {
-                if !write_stdout("History saved.\n") {
+                if !json && !write_stdout("History saved.\n") {
                     return 1u8
                 }
             },
