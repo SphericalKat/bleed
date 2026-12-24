@@ -1,0 +1,243 @@
+namespace bleed
+
+/// Coarse default flush interval (5 minutes in nanoseconds) so bleed never thrashes the SSD.
+pub const DEFAULT_FLUSH_INTERVAL_NS: u64 = 300_000_000_000u64
+
+@derive(Eq, Show, std.Json)
+pub struct DailyAppWrite {
+    pub day_key: str
+    pub app_name: str
+    pub bytes_written: u64
+}
+
+/// Non-linear rollup buffer backed by bsqlite on flush/query.
+/// Must NOT hold an open linear `bsqlite.Database` field so `HistoryStore` remains `Discard` for UI state.
+pub struct HistoryStore {
+    pub db_path: str
+    pub flush_interval_ns: u64
+    pub last_flush_ns: u64
+    pub flush_count: u64
+    priv pending_day: str
+    priv pending_deltas: Map<str, u64>
+}
+
+pub fn HistoryStore.new(db_path: str, flush_interval_ns: u64) -> HistoryStore {
+    HistoryStore {
+        db_path: db_path.clone(),
+        flush_interval_ns,
+        last_flush_ns: 0u64,
+        flush_count: 0u64,
+        pending_day: "",
+        pending_deltas: Map.new<str, u64>(),
+    }
+}
+
+/// Formats a UTC wall-clock timestamp (`std.time.Timestamp`) into `"YYYY-MM-DD"` (civil date from epoch days).
+pub fn day_key_from_timestamp(ts: std.time.Timestamp) -> str {
+    let ns = std.num.max(ts.ns, 0i64).to_u64()
+    let sec = ns / 1_000_000_000u64
+    let z = (sec / 86400u64).to_i64() + 719468i64
+    let era = z / 146097i64
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = mp + if mp < 10i64 { 3i64 } else { -9i64 }
+    let year = y + if m <= 2i64 { 1i64 } else { 0i64 }
+    let out = ""
+    push_padded_4(mut out, year.to_u64())
+    out.push("-")
+    push_padded_2(mut out, m.to_u64())
+    out.push("-")
+    push_padded_2(mut out, d.to_u64())
+    out
+}
+
+/// Resolves default database path (`"$HOME/.local/share/bleed/history.db"` or `"/tmp/bleed-history.db"` fallback).
+pub fn default_history_db_path() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME")
+    if home is .Some(h) {
+        if !h.is_empty() {
+            return "$h/.local/share/bleed/history.db"
+        }
+    }
+    "/tmp/bleed-history.db"
+}
+
+/// Records in-memory write deltas for `day_key` without touching disk.
+pub fn HistoryStore.record_deltas(mut store: HistoryStore, day_key: str, deltas: Map<str, u64>) {
+    store.pending_day = day_key.clone()
+    let keys = deltas.keys_view()
+    for i in 0..keys.len() {
+        let app_name = keys[i]
+        let delta = deltas.get_cloned_str(app_name) ?? 0u64
+        if delta == 0u64 {
+            continue
+        }
+        let key = "${day_key}\t${app_name}"
+        let prev = store.pending_deltas.get_cloned_str(key) ?? 0u64
+        store.pending_deltas.insert(key, prev.saturating_add(delta))
+    }
+}
+
+pub fn HistoryStore.has_pending(store: HistoryStore) -> bool {
+    store.pending_deltas.len() > 0u64
+}
+
+/// Flushes only if `store.has_pending()` AND `now_ns.saturating_sub(store.last_flush_ns) >= store.flush_interval_ns`.
+/// Returns true if a SQLite transaction was executed, false if skipped.
+pub fn HistoryStore.maybe_flush(mut store: HistoryStore, now_ns: u64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !store.has_pending() {
+        return false
+    }
+    if now_ns.saturating_sub(store.last_flush_ns) < store.flush_interval_ns {
+        return false
+    }
+    let written = store.flush_now(now_ns)?
+    written > 0u64
+}
+
+/// Immediately flushes all pending deltas in ONE single `BEGIN IMMEDIATE ... COMMIT` SQLite transaction
+/// (no-op returning 0u64 if `pending` is empty), clears pending deltas, updates `last_flush_ns` and increments `flush_count`.
+pub fn HistoryStore.flush_now(mut store: HistoryStore, now_ns: u64) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !store.has_pending() {
+        return 0u64
+    }
+    let keys = store.pending_deltas.keys_view()
+    let entries: Vec<(str, u64)> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() {
+        entries.push((keys[i].clone(), store.pending_deltas.get_cloned_str(keys[i]) ?? 0u64))
+    }
+
+    let db = bsqlite.Database.open_rw(store.db_path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS daily_app_writes (day_key TEXT NOT NULL, app_name TEXT NOT NULL, bytes_written INTEGER NOT NULL, PRIMARY KEY (day_key, app_name))")?
+    let rows = db.transaction_immediate(|mut tx: bsqlite.Database| -> u64 {
+        let count: u64 = 0u64
+        for entry in entries {
+            let key = entry.0
+            let delta = entry.1
+            let sep: u64 = match try { key.find("\t")? } {
+                .Ok(i) => i,
+                .Err(_) => continue,
+            }
+            let day = key[0..sep]
+            let app = key[sep + 1u64..key.len()]
+            let params: Vec<bsqlite.OwnedVal> = Vec.with_capacity(3)
+            params.push(bsqlite.OwnedVal.text(day))
+            params.push(bsqlite.OwnedVal.text(app))
+            params.push(bsqlite.OwnedVal.Int(delta.to_i64()))
+            let _ = tx.exec_params("INSERT INTO daily_app_writes (day_key, app_name, bytes_written) VALUES (?1, ?2, ?3) ON CONFLICT(day_key, app_name) DO UPDATE SET bytes_written = bytes_written + excluded.bytes_written", params.view_of())?
+            count += 1u64
+        }
+        count
+    })?
+
+    store.pending_deltas.clear()
+    store.last_flush_ns = now_ns
+    store.flush_count += 1u64
+    rows
+}
+
+/// Loads persisted `app_name -> bytes_written` totals for `day_key` from SQLite (returns empty Map if DB file or rows do not exist yet).
+pub fn HistoryStore.load_day_map(store: HistoryStore, day_key: str) -> Map<str, u64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let exists = try { std.sys.Fs.exists(store.db_path)? } catch { std.sys.IoError { .. } => false }
+    let out: Map<str, u64> = Map.new<str, u64>()
+    if !exists {
+        return out
+    }
+    let db = bsqlite.Database.open(store.db_path)?
+    defer bsqlite.Database.close(move db)
+    if !table_exists(mut db)? {
+        return out
+    }
+    let params: Vec<bsqlite.OwnedVal> = Vec.with_capacity(1)
+    params.push(bsqlite.OwnedVal.text(day_key))
+    let rows = db.query_params("SELECT day_key, app_name, bytes_written FROM daily_app_writes WHERE day_key = ?1 ORDER BY bytes_written DESC, app_name ASC", params.view_of())?
+    for i in 0..rows.len() {
+        let app_cell = rows.cell(i, 1)
+        if app_cell is .Some(cell) {
+            let app = cell.as_str()
+            if app is .Some(app_name) {
+                let bytes: u64 = match rows.cell(i, 2) {
+                    .Some(bc) => match bc.as_i64() {
+                        .Some(n) => std.num.max(n, 0i64).to_u64(),
+                        .None => 0u64,
+                    },
+                    .None => 0u64,
+                }
+                out.insert(app_name, bytes)
+            }
+        }
+    }
+    out
+}
+
+/// Queries persisted rows for `day_key` sorted by `bytes_written` descending.
+pub fn HistoryStore.query_day(store: HistoryStore, day_key: str) -> Vec<DailyAppWrite> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let exists = try { std.sys.Fs.exists(store.db_path)? } catch { std.sys.IoError { .. } => false }
+    let out: Vec<DailyAppWrite> = Vec.new()
+    if !exists {
+        return out
+    }
+    let db = bsqlite.Database.open(store.db_path)?
+    defer bsqlite.Database.close(move db)
+    if !table_exists(mut db)? {
+        return out
+    }
+    let params: Vec<bsqlite.OwnedVal> = Vec.with_capacity(1)
+    params.push(bsqlite.OwnedVal.text(day_key))
+    let rows = db.query_params("SELECT day_key, app_name, bytes_written FROM daily_app_writes WHERE day_key = ?1 ORDER BY bytes_written DESC, app_name ASC", params.view_of())?
+    for i in 0..rows.len() {
+        let app_cell = rows.cell(i, 1)
+        if app_cell is .Some(cell) {
+            let app = cell.as_str()
+            if app is .Some(app_name) {
+                let bytes: u64 = match rows.cell(i, 2) {
+                    .Some(bc) => match bc.as_i64() {
+                        .Some(n) => std.num.max(n, 0i64).to_u64(),
+                        .None => 0u64,
+                    },
+                    .None => 0u64,
+                }
+                let day = match rows.cell(i, 0) {
+                    .Some(dc) => dc.as_str() ?? day_key.clone(),
+                    .None => day_key.clone(),
+                }
+                out.push(DailyAppWrite {
+                    day_key: day,
+                    app_name,
+                    bytes_written: bytes,
+                })
+            }
+        }
+    }
+    out
+}
+
+priv fn table_exists(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'daily_app_writes'")?
+    !rows.is_empty()
+}
+
+priv fn push_padded_2(mut out: str, value: u64) {
+    if value < 10u64 {
+        out.push("0")
+    }
+    std.text.push_u64(mut out, value)
+}
+
+priv fn push_padded_4(mut out: str, value: u64) {
+    if value < 1000u64 {
+        out.push("0")
+    }
+    if value < 100u64 {
+        out.push("0")
+    }
+    if value < 10u64 {
+        out.push("0")
+    }
+    std.text.push_u64(mut out, value)
+}
