@@ -99,18 +99,6 @@ priv fn treemap_check_layout(
     assert total_bytes == expected_bytes
 }
 
-priv fn treemap_child_id(tree: DirTree, parent_id: u64, name: str) -> u64 {
-    let items: Vec<TopItem> = tree.top_children(parent_id, 1000u64)
-    let found = for item in items {
-        if item.name == name {
-            break item.node_id
-        }
-    } else {
-        NO_NODE_ID
-    }
-    found
-}
-
 test "squarified layout conserves area, stays inside bounds, and centers hit-test to their own cell" {
     let equal: [u64] = [100u64, 100u64, 100u64, 100u64, 100u64, 100u64, 100u64, 100u64]
     let equal_tree: DirTree = treemap_tree_from_weights(equal)
@@ -217,9 +205,9 @@ test "breadcrumbs walk a scanned temp tree from root to depth-three leaf" {
         std.sys.write_text(std.path.join(root, "a/b/leaf.bin"), "0123456789")?
 
         let tree: DirTree = scan_directory(root)?
-        let a_id: u64 = treemap_child_id(tree, tree.root_id, "a")
-        let b_id: u64 = treemap_child_id(tree, a_id, "b")
-        let leaf_id: u64 = treemap_child_id(tree, b_id, "leaf.bin")
+        let a_id: u64 = find_child(tree, tree.root_id, "a") ?? NO_NODE_ID
+        let b_id: u64 = find_child(tree, a_id, "b") ?? NO_NODE_ID
+        let leaf_id: u64 = find_child(tree, b_id, "leaf.bin") ?? NO_NODE_ID
         assert a_id != NO_NODE_ID && b_id != NO_NODE_ID && leaf_id != NO_NODE_ID
 
         let trail: Vec<BreadcrumbItem> = breadcrumb_path(tree, leaf_id)

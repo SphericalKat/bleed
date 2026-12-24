@@ -236,10 +236,9 @@ pub fn WriteMonitor.ingest_samples(
         let group_session = m.group_session.get_cloned(group_name) ?? 0u64
         let baseline_daily = m.daily_baselines.get_cloned(group_name) ?? 0u64
         let daily_written = baseline_daily.saturating_add(group_session)
-        let mb_per_min = (group_bps.to_f64() * 60.0) / BYTES_PER_MB_F64
+        let mb_per_min = bps_to_mb_per_min(group_bps)
         let projected_gb_per_day = (group_bps.to_f64() * 86400.0) / BYTES_PER_GB_F64
-        let daily_gb = daily_written.to_f64() / BYTES_PER_GB_F64
-        let exceeds_alert = projected_gb_per_day >= m.alert_gb_per_day || daily_gb >= m.alert_gb_per_day
+        let exceeds_alert = group_exceeds_alert(projected_gb_per_day, daily_written, m.alert_gb_per_day)
         let proc_count = procs.len()
         let display_label = if proc_count > 1u64 {
             "${group_name} (${proc_count} procs)"
@@ -288,7 +287,7 @@ pub fn WriteMonitor.ingest_samples(
         sample_interval_ms: dt_ns / 1_000_000u64,
         alert_gb_per_day: m.alert_gb_per_day,
         total_bytes_per_sec: total_bps,
-        total_mb_per_min: (total_bps.to_f64() * 60.0) / BYTES_PER_MB_F64,
+        total_mb_per_min: bps_to_mb_per_min(total_bps),
         total_session_written_bytes: total_session,
         alert_count,
         groups,
@@ -335,10 +334,32 @@ pub fn format_mb_per_min(mb_per_min: f64) -> str {
     } else {
         0.0
     }
-    let tenths = (safe * 10.0 + 0.5).to_u64()
-    let whole = tenths / 10u64
-    let frac = tenths % 10u64
-    "${whole}.${frac} MB/min"
+    "${std.text.fmt_f64_fixed(safe, 1u64)} MB/min"
+}
+
+priv fn bps_to_mb_per_min(bytes_per_sec: u64) -> f64 {
+    (bytes_per_sec.to_f64() * 60.0) / BYTES_PER_MB_F64
+}
+
+priv fn group_exceeds_alert(
+    projected_gb_per_day: f64,
+    daily_written_bytes: u64,
+    alert_gb_per_day: f64,
+) -> bool {
+    projected_gb_per_day >= alert_gb_per_day
+        || (daily_written_bytes.to_f64() / BYTES_PER_GB_F64) >= alert_gb_per_day
+}
+
+priv fn format_alert_gb(gb: f64) -> str {
+    let safe: f64 = if std.f64.is_finite(gb) && gb > 0.0 { gb } else { DEFAULT_ALERT_GB_PER_DAY }
+    let tenths: u64 = (safe * 10.0 + 0.5).to_u64()
+    let whole: u64 = tenths / 10u64
+    let frac: u64 = tenths % 10u64
+    if frac == 0u64 {
+        "${whole}"
+    } else {
+        "${whole}.${frac}"
+    }
 }
 
 priv fn normalize_alert(alert_gb_per_day: f64) -> f64 {

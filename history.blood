@@ -17,7 +17,6 @@ pub struct HistoryStore {
     pub flush_interval_ns: u64
     pub last_flush_ns: u64
     pub flush_count: u64
-    priv pending_day: str
     priv pending_deltas: Map<str, u64>
 }
 
@@ -27,7 +26,6 @@ pub fn HistoryStore.new(db_path: str, flush_interval_ns: u64) -> HistoryStore {
         flush_interval_ns,
         last_flush_ns: 0u64,
         flush_count: 0u64,
-        pending_day: "",
         pending_deltas: Map.new<str, u64>(),
     }
 }
@@ -68,7 +66,6 @@ pub fn default_history_db_path() -> str needs { std.sys.Env } {
 
 /// Records in-memory write deltas for `day_key` without touching disk.
 pub fn HistoryStore.record_deltas(mut store: HistoryStore, day_key: str, deltas: Map<str, u64>) {
-    store.pending_day = day_key.clone()
     let keys = deltas.keys_view()
     for i in 0..keys.len() {
         let app_name = keys[i]
@@ -143,34 +140,10 @@ pub fn HistoryStore.flush_now(mut store: HistoryStore, now_ns: u64) -> u64 needs
 
 /// Loads persisted `app_name -> bytes_written` totals for `day_key` from SQLite (returns empty Map if DB file or rows do not exist yet).
 pub fn HistoryStore.load_day_map(store: HistoryStore, day_key: str) -> Map<str, u64> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let exists = try { std.sys.Fs.exists(store.db_path)? } catch { std.sys.IoError { .. } => false }
+    let rows = store.query_day(day_key)?
     let out: Map<str, u64> = Map.new<str, u64>()
-    if !exists {
-        return out
-    }
-    let db = bsqlite.Database.open(store.db_path)?
-    defer bsqlite.Database.close(move db)
-    if !table_exists(mut db)? {
-        return out
-    }
-    let params: Vec<bsqlite.OwnedVal> = Vec.with_capacity(1)
-    params.push(bsqlite.OwnedVal.text(day_key))
-    let rows = db.query_params("SELECT day_key, app_name, bytes_written FROM daily_app_writes WHERE day_key = ?1 ORDER BY bytes_written DESC, app_name ASC", params.view_of())?
-    for i in 0..rows.len() {
-        let app_cell = rows.cell(i, 1)
-        if app_cell is .Some(cell) {
-            let app = cell.as_str()
-            if app is .Some(app_name) {
-                let bytes: u64 = match rows.cell(i, 2) {
-                    .Some(bc) => match bc.as_i64() {
-                        .Some(n) => std.num.max(n, 0i64).to_u64(),
-                        .None => 0u64,
-                    },
-                    .None => 0u64,
-                }
-                out.insert(app_name, bytes)
-            }
-        }
+    for row in move rows {
+        out.insert(row.app_name, row.bytes_written)
     }
     out
 }
@@ -215,6 +188,18 @@ pub fn HistoryStore.query_day(store: HistoryStore, day_key: str) -> Vec<DailyApp
         }
     }
     out
+}
+
+priv fn load_baselines(history: HistoryStore, day: str) -> Map<str, u64> needs { std.sys.Fs } {
+    let loaded: Result<Map<str, u64>, bsqlite.Error> = try {
+        .Ok(history.load_day_map(day)?)
+    } catch {
+        e => .Err(e),
+    }
+    match loaded {
+        .Ok(map) => map,
+        .Err(_e) => Map.new<str, u64>(),
+    }
 }
 
 priv fn table_exists(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {

@@ -1,27 +1,10 @@
 namespace bleed
 
-priv const APP_TEST_MIB: u64 = 1_048_576u64
-
-priv layer AppFixedIoProbe(batch: Vec<ProcIoSample>): IoProbe {
-    fn sample_processes() -> Vec<ProcIoSample> {
-        batch.clone()
-    }
-}
-
-priv fn app_sample(pid: i32, name: str, written: u64) -> ProcIoSample {
-    ProcIoSample {
-        pid: pid,
-        name: name.clone(),
-        bytes_read: 1024u64,
-        bytes_written: written,
-    }
-}
-
 priv fn app_small_batch() -> Vec<ProcIoSample> {
     let batch: Vec<ProcIoSample> = [
-        app_sample(101i32, "Helium Helper (Renderer)", 1_000_000u64),
-        app_sample(102i32, "Helium Helper (GPU)", 500_000u64),
-        app_sample(200i32, "clean_daemon", 100_000u64),
+        sample(101i32, "Helium Helper (Renderer)", 1_000_000u64),
+        sample(102i32, "Helium Helper (GPU)", 500_000u64),
+        sample(200i32, "clean_daemon", 100_000u64),
     ]
     batch
 }
@@ -92,7 +75,7 @@ priv fn app_test_tree() -> DirTree {
 }
 
 test "storage tab draws treemap triangles, drills into a directory on click, selects a file, and returns on Backspace" {
-    provide { std.sys.Host, AppFixedIoProbe(app_small_batch()) } {
+    provide { std.sys.Host, FixedIoProbe(app_small_batch()) } {
         let monitor = WriteMonitor.new(5.0)
         let (r0, _) = monitor.sample_now(std.sys.Clock.now())
         let history = HistoryStore.new("/tmp/bleed-app-storage-test.db", DEFAULT_FLUSH_INTERVAL_NS)
@@ -179,11 +162,11 @@ test "writes tab switches by button, flags heavy writers, clears alerts at a hig
         let monitor = WriteMonitor.new(5.0)
         let batch0: Vec<ProcIoSample> = app_small_batch()
         let batch1: Vec<ProcIoSample> = [
-            app_sample(101i32, "Helium Helper (Renderer)", 1_000_000u64 + 300u64 * APP_TEST_MIB),
-            app_sample(102i32, "Helium Helper (GPU)", 500_000u64 + 300u64 * APP_TEST_MIB),
-            app_sample(200i32, "clean_daemon", 100_000u64 + 1u64 * APP_TEST_MIB),
+            sample(101i32, "Helium Helper (Renderer)", 1_000_000u64 + 300u64 * MIB),
+            sample(102i32, "Helium Helper (GPU)", 500_000u64 + 300u64 * MIB),
+            sample(200i32, "clean_daemon", 100_000u64 + 1u64 * MIB),
         ]
-        let (r0, _) = provide { AppFixedIoProbe(batch0) } {
+        let (r0, _) = provide { FixedIoProbe(batch0) } {
             monitor.sample_now(std.sys.Clock.now())
         }
         let s = AppState.new(app_test_tree(), r0, monitor, history)
@@ -194,13 +177,13 @@ test "writes tab switches by button, flags heavy writers, clears alerts at a hig
         let _ = w.step_with(s, mut sh, text, draw_app)
 
         let tab_id = ui.key("app").child("top_bar").child("actions").child("tab_writes")
-        provide { AppFixedIoProbe(batch0) } {
+        provide { FixedIoProbe(batch0) } {
             w.input_with(mut s, ui.Input.Activate { id: tab_id }, draw_app, step_app)
         }
         assert s.tab is .Writes
         let _ = w.step_with(s, mut sh, text, draw_app)
 
-        provide { AppFixedIoProbe(batch1) } {
+        provide { FixedIoProbe(batch1) } {
             step_app(mut s, .RefreshWrites, ui.Cmds.new<AppMsg>())
         }
         assert s.report.alert_count >= 1u64
@@ -215,7 +198,7 @@ test "writes tab switches by button, flags heavy writers, clears alerts at a hig
             s.report.groups[i].exceeds_alert = true
         }
         s.report.alert_count = s.report.groups.len()
-        provide { AppFixedIoProbe(batch1) } {
+        provide { FixedIoProbe(batch1) } {
             step_app(mut s, .AdjustAlertGb(50i64), ui.Cmds.new<AppMsg>())
         }
         assert s.monitor.alert_gb_per_day() == 55.0
@@ -223,7 +206,7 @@ test "writes tab switches by button, flags heavy writers, clears alerts at a hig
         assert s.report.alert_count == 0u64
         assert !s.report.groups[0u64].exceeds_alert
 
-        provide { AppFixedIoProbe(batch1) } {
+        provide { FixedIoProbe(batch1) } {
             step_app(mut s, .ToggleGroupExpand("Helium Helper"), ui.Cmds.new<AppMsg>())
         }
         assert s.expanded_groups.contains("Helium Helper")

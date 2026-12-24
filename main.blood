@@ -396,7 +396,7 @@ priv fn format_writes_report(report: WriteReport, history: HistoryStore, day: st
         let proc_shown = if proc_count > 8u64 { 8u64 } else { proc_count }
         for j in 0..proc_shown {
             let p = g.procs[j]
-            let rate: str = format_mb_per_min((p.bytes_per_sec.to_f64() * 60.0) / BYTES_PER_MB_F64)
+            let rate: str = format_mb_per_min(bps_to_mb_per_min(p.bytes_per_sec))
             out.push("    PID ${p.pid}  ${p.name}  ${rate}  total ${format_bytes(p.total_written_bytes)}\n")
         }
     }
@@ -415,18 +415,6 @@ priv fn format_writes_report(report: WriteReport, history: HistoryStore, day: st
     }
     out.push("\nSaved today (${day}): ${format_bytes(saved_total)}\n")
     out
-}
-
-priv fn load_baselines(history: HistoryStore, day: str) -> Map<str, u64> needs { std.sys.Fs } {
-    let loaded: Result<Map<str, u64>, bsqlite.Error> = try {
-        .Ok(history.load_day_map(day)?)
-    } catch {
-        e => .Err(e),
-    }
-    match loaded {
-        .Ok(map) => map,
-        .Err(_e) => Map.new<str, u64>(),
-    }
 }
 
 priv fn write_stdout(text: str) -> bool needs { std.sys.Stdio } {

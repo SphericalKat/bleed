@@ -168,8 +168,7 @@ pub fn step_app(
             s.report.alert_gb_per_day = next
             let alert_count: u64 = 0u64
             for g in mut s.report.groups {
-                let exceeds: bool = g.projected_gb_per_day >= next
-                    || (g.daily_written_bytes.to_f64() / BYTES_PER_GB_F64) >= next
+                let exceeds: bool = group_exceeds_alert(g.projected_gb_per_day, g.daily_written_bytes, next)
                 g.exceeds_alert = exceeds
                 if exceeds {
                     alert_count += 1u64
@@ -565,7 +564,7 @@ priv fn draw_writes_tab(s: AppState, mut v: ui.View<AppMsg>, theme: ui.Theme) {
                                             },
                                             |mut v| {
                                                 v.text("proc_name", "PID ${p.pid}  ${p.name}", mono_st)
-                                                v.text("proc_rate", format_mb_per_min((p.bytes_per_sec.to_f64() * 60.0) / BYTES_PER_MB_F64), mono_st)
+                                                v.text("proc_rate", format_mb_per_min(bps_to_mb_per_min(p.bytes_per_sec)), mono_st)
                                                 v.text("proc_total", "Total ${format_bytes(p.total_written_bytes)}", muted_st)
                                             },
                                         )
@@ -662,17 +661,5 @@ priv fn flush_history(mut s: AppState) needs { std.sys.Clock, std.sys.Fs } {
             s.status = if saved > 0u64 { "Saved write history" } else { "Nothing to save" }
         },
         .Err(message) => s.status = message,
-    }
-}
-
-priv fn format_alert_gb(gb: f64) -> str {
-    let safe: f64 = if std.f64.is_finite(gb) && gb > 0.0 { gb } else { DEFAULT_ALERT_GB_PER_DAY }
-    let tenths: u64 = (safe * 10.0 + 0.5).to_u64()
-    let whole: u64 = tenths / 10u64
-    let frac: u64 = tenths % 10u64
-    if frac == 0u64 {
-        "${whole}"
-    } else {
-        "${whole}.${frac}"
     }
 }
