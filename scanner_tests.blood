@@ -185,7 +185,6 @@ test "classifies hotspot paths and counts each file in one category" {
     assert StorageCategory.SystemAndVms.label() == "System & VMs"
     assert StorageCategory.Media.label() == "Media"
     assert StorageCategory.Other.label() == "Other"
-    assert ALL_CATEGORIES.len() == 6u64
 
     provide { std.sys.Host } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bleed-scan-cats")?

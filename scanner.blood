@@ -32,13 +32,18 @@ pub fn scan_directory_with(root_path: str, opts: ScanOptions) -> DirTree needs {
         let nodes: Vec<DirNode> = [root]
         return DirTree { nodes: nodes, root_id: 0u64, skipped_errors: 0u64 }
     }
-    let collected: (Vec<DirNode>, Vec<Vec<u64>>, u64) = collect_entries(root_path, opts.max_depth)
-    let (raw_nodes, children, skipped) = collected
-    aggregate_raw(mut raw_nodes, mut children)
-    compact_tree(raw_nodes, children, skipped)
+    let scan: RawScan = collect_entries(root_path, opts.max_depth)
+    aggregate_raw(mut scan.nodes, mut scan.children)
+    compact_tree(scan)
 }
 
-priv fn collect_entries(root_path: str, max_depth: u64) -> (Vec<DirNode>, Vec<Vec<u64>>, u64) needs { std.sys.Fs } {
+priv struct RawScan {
+    nodes: Vec<DirNode>
+    children: Vec<Vec<u64>>
+    skipped_errors: u64
+}
+
+priv fn collect_entries(root_path: str, max_depth: u64) -> RawScan needs { std.sys.Fs } {
     let root_name: str = path_leaf(root_path)
     let root_category: StorageCategory = classify_path(root_path, root_name, true)
     let raw_nodes: Vec<DirNode> = Vec.with_capacity(256u64)
@@ -155,7 +160,7 @@ priv fn collect_entries(root_path: str, max_depth: u64) -> (Vec<DirNode>, Vec<Ve
     }
     let errs: [str] = w.all_errors()
     skipped = skipped.saturating_add(errs.len())
-    (raw_nodes, children, skipped)
+    RawScan { nodes: raw_nodes, children: children, skipped_errors: skipped }
 }
 
 priv fn stat_file_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
@@ -167,7 +172,7 @@ priv fn stat_file_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
 }
 
 priv fn parent_rel_of(rel: str) -> str {
-    let i: u64 = rel.len
+    let i: u64 = rel.len()
     while i > 0u64 {
         if is_path_sep(rel.byte(i - 1u64)) {
             return rel[0..i - 1u64].clone()
@@ -245,8 +250,8 @@ priv fn dominant_category(raw_nodes: Vec<DirNode>, children: Vec<Vec<u64>>, pare
     best
 }
 
-priv fn compact_tree(raw_nodes: Vec<DirNode>, children: Vec<Vec<u64>>, skipped_errors: u64) -> DirTree {
-    let total: u64 = raw_nodes.len()
+priv fn compact_tree(scan: RawScan) -> DirTree {
+    let total: u64 = scan.nodes.len()
     let nodes: Vec<DirNode> = Vec.with_capacity(total)
     let queue: Vec<(u64, u64)> = Vec.with_capacity(total)
     queue.push((0u64, NO_NODE_ID))
@@ -254,27 +259,27 @@ priv fn compact_tree(raw_nodes: Vec<DirNode>, children: Vec<Vec<u64>>, skipped_e
     while q < queue.len() {
         let raw_idx: u64 = queue[q].0
         let parent_id: u64 = queue[q].1
-        let kid_count: u64 = children[raw_idx].len()
+        let kid_count: u64 = scan.children[raw_idx].len()
         let first_child: u64 = if kid_count == 0u64 { 0u64 } else { queue.len() }
         nodes.push(DirNode {
             id: q,
             parent: parent_id,
-            name: raw_nodes[raw_idx].name.clone(),
-            path: raw_nodes[raw_idx].path.clone(),
-            bytes: raw_nodes[raw_idx].bytes,
-            file_count: raw_nodes[raw_idx].file_count,
-            is_dir: raw_nodes[raw_idx].is_dir,
-            category: raw_nodes[raw_idx].category,
+            name: scan.nodes[raw_idx].name.clone(),
+            path: scan.nodes[raw_idx].path.clone(),
+            bytes: scan.nodes[raw_idx].bytes,
+            file_count: scan.nodes[raw_idx].file_count,
+            is_dir: scan.nodes[raw_idx].is_dir,
+            category: scan.nodes[raw_idx].category,
             first_child: first_child,
             child_count: kid_count,
         })
         let k: u64 = 0u64
         while k < kid_count {
-            let child_raw: u64 = children[raw_idx][k]
+            let child_raw: u64 = scan.children[raw_idx][k]
             queue.push((child_raw, q))
             k = k + 1u64
         }
         q = q + 1u64
     }
-    DirTree { nodes: nodes, root_id: 0u64, skipped_errors: skipped_errors }
+    DirTree { nodes: nodes, root_id: 0u64, skipped_errors: scan.skipped_errors }
 }

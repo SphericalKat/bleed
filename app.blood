@@ -202,16 +202,8 @@ pub fn launch_bleed_gui(
             return 1u8
         },
     }
-    let day: str = day_key_from_timestamp(std.sys.Clock.wall())
-    let history: HistoryStore = HistoryStore.new(default_history_db_path(), DEFAULT_FLUSH_INTERVAL_NS)
-    let baselines: Map<str, u64> = load_baselines(history, day)
-    let monitor: WriteMonitor = WriteMonitor.new(DEFAULT_ALERT_GB_PER_DAY)
-    monitor.set_daily_baselines(baselines)
-    let (_, _) = monitor.sample_now(std.sys.Clock.now())
-    std.sys.Clock.sleep(std.time.millis(100))
-    let (report, deltas) = monitor.sample_now(std.sys.Clock.now())
-    history.record_deltas(day, deltas)
-    let state: AppState = AppState.new(tree, report, monitor, history)
+    let session: WriteSession = start_write_session(DEFAULT_ALERT_GB_PER_DAY, std.time.millis(100))
+    let state: AppState = AppState.new(tree, session.report, session.monitor, session.history)
     run_desktop_window(move state)
 }
 
@@ -580,15 +572,6 @@ priv fn draw_writes_tab(s: AppState, mut v: ui.View<AppMsg>, theme: ui.Theme) {
     )
 }
 
-priv fn refresh_cells(mut s: AppState) {
-    s.cells = layout_treemap(
-        s.tree,
-        s.current_root_id,
-        TreemapRect { x: 0.0, y: 0.0, w: s.treemap_w, h: s.treemap_h },
-        TREEMAP_MAX_CELLS,
-    )
-}
-
 priv fn ensure_treemap_size(mut s: AppState, w: f32, h: f32) {
     if w > 10.0 && h > 10.0 && (w != s.treemap_w || h != s.treemap_h) {
         s.treemap_w = w
@@ -628,6 +611,15 @@ priv fn navigate_up(mut s: AppState) {
     s.selected_node = .None
     s.hovered_node = .None
     refresh_cells(mut s)
+}
+
+priv fn refresh_cells(mut s: AppState) {
+    s.cells = layout_treemap(
+        s.tree,
+        s.current_root_id,
+        TreemapRect { x: 0.0, y: 0.0, w: s.treemap_w, h: s.treemap_h },
+        TREEMAP_MAX_CELLS,
+    )
 }
 
 priv fn sample_writes(mut s: AppState) needs { IoProbe, std.sys.Clock, std.sys.Fs } {

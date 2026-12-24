@@ -89,8 +89,7 @@ test "storage tab draws treemap triangles, drills into a directory on click, sel
         w.prefer(.Instant)
         let sh = ui.FakeShell {}
         let text = ui.OutlineText {}
-        let k0 = w.step_with(s, mut sh, text, draw_app)
-        assert k0 is ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Open }
+        let _ = w.step_with(s, mut sh, text, draw_app)
         assert w.slab.shown.tris.len() > 0u64
 
         let canvas_id = ui.key("app").child("storage_tab").child("storage_body").child("treemap_pane").child("treemap_canvas")

@@ -92,19 +92,6 @@ pub struct WriteReport {
     pub groups: Vec<AppWriteGroup>
 }
 
-priv struct PidBaseline {
-    priv name: str
-    priv last_written: u64
-    priv session_written: u64
-}
-
-priv struct GroupAccum {
-    priv group_name: str
-    priv bytes_per_sec: u64
-    priv total_written: u64
-    priv procs: Vec<ProcWriteRow>
-}
-
 pub struct WriteMonitor {
     priv alert_gb_per_day: f64
     priv prev_ns: Option<u64>
@@ -337,6 +324,82 @@ pub fn format_mb_per_min(mb_per_min: f64) -> str {
     "${std.text.fmt_f64_fixed(safe, 1u64)} MB/min"
 }
 
+priv struct PidBaseline {
+    priv name: str
+    priv last_written: u64
+    priv session_written: u64
+}
+
+priv struct GroupAccum {
+    priv group_name: str
+    priv bytes_per_sec: u64
+    priv total_written: u64
+    priv procs: Vec<ProcWriteRow>
+}
+
+priv struct WriteSession {
+    monitor: WriteMonitor
+    history: HistoryStore
+    report: WriteReport
+    day: str
+    last_sample_ns: u64
+}
+
+priv fn start_write_session(
+    alert_gb: f64,
+    warmup: std.time.Duration,
+) -> WriteSession needs { IoProbe, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let day: str = day_key_from_timestamp(std.sys.Clock.wall())
+    let history: HistoryStore = HistoryStore.new(default_history_db_path(), DEFAULT_FLUSH_INTERVAL_NS)
+    let baselines: Map<str, u64> = load_baselines(history, day)
+    let monitor: WriteMonitor = WriteMonitor.new(alert_gb)
+    monitor.set_daily_baselines(baselines)
+    let (_, _) = monitor.sample_now(std.sys.Clock.now())
+    std.sys.Clock.sleep(warmup)
+    let now_ns: u64 = std.sys.Clock.now()
+    let (report, deltas) = monitor.sample_now(now_ns)
+    history.record_deltas(day, deltas)
+    WriteSession {
+        monitor: monitor,
+        history: history,
+        report: report,
+        day: day,
+        last_sample_ns: now_ns,
+    }
+}
+
+priv fn format_writes_report(report: WriteReport, day: str, saved_today_bytes: u64) -> str {
+    let out = ""
+    out.push("Bleed disk writes\n")
+    out.push("Rate: ${format_mb_per_min(report.total_mb_per_min)}\n")
+    out.push("Session writes: ${format_bytes(report.total_session_written_bytes)}\n")
+    out.push("Alert threshold: ${format_alert_gb(report.alert_gb_per_day)} GB/day\n")
+    out.push("Apps above threshold: ${report.alert_count}\n")
+    if report.groups.len() == 0u64 {
+        out.push("\nNo processes sampled.\n")
+    }
+    for i in 0..report.groups.len() {
+        let g = report.groups[i]
+        out.push("\n${g.display_label}\n")
+        out.push("  Rate: ${format_mb_per_min(g.mb_per_min)}\n")
+        out.push("  Session: ${format_bytes(g.session_written_bytes)}\n")
+        out.push("  Today: ${format_bytes(g.daily_written_bytes)}\n")
+        out.push("  Total: ${format_bytes(g.total_written_bytes)}\n")
+        if g.exceeds_alert {
+            out.push("  Alert: above the daily threshold\n")
+        }
+        let proc_count = g.procs.len()
+        let proc_shown = if proc_count > 8u64 { 8u64 } else { proc_count }
+        for j in 0..proc_shown {
+            let p = g.procs[j]
+            let rate: str = format_mb_per_min(bps_to_mb_per_min(p.bytes_per_sec))
+            out.push("    PID ${p.pid}  ${p.name}  ${rate}  total ${format_bytes(p.total_written_bytes)}\n")
+        }
+    }
+    out.push("\nSaved today (${day}): ${format_bytes(saved_today_bytes)}\n")
+    out
+}
+
 priv fn bps_to_mb_per_min(bytes_per_sec: u64) -> f64 {
     (bytes_per_sec.to_f64() * 60.0) / BYTES_PER_MB_F64
 }
@@ -363,7 +426,7 @@ priv fn format_alert_gb(gb: f64) -> str {
 }
 
 priv fn normalize_alert(alert_gb_per_day: f64) -> f64 {
-    if alert_gb_per_day <= 0.0 {
+    if !std.f64.is_finite(alert_gb_per_day) || alert_gb_per_day <= 0.0 {
         DEFAULT_ALERT_GB_PER_DAY
     } else {
         alert_gb_per_day

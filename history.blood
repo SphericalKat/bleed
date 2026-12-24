@@ -108,6 +108,25 @@ pub fn HistoryStore.flush_now(mut store: HistoryStore, now_ns: u64) -> u64 needs
         entries.push((keys[i].clone(), store.pending_deltas.get_cloned_str(keys[i]) ?? 0u64))
     }
 
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(store.db_path)?)
+    } catch {
+        std.NotFound => .None,
+    }
+    if parent_opt is .Some(parent) {
+        if !parent.is_empty() {
+            let made: Result<bool, std.sys.IoError> = try {
+                std.sys.Fs.make_dir_all(parent)?
+                .Ok(true)
+            } catch {
+                e => .Err(e),
+            }
+            match made {
+                .Ok(_) => (),
+                .Err(_e) => (),
+            }
+        }
+    }
     let db = bsqlite.Database.open_rw(store.db_path)?
     defer bsqlite.Database.close(move db)
     let _ = db.exec("CREATE TABLE IF NOT EXISTS daily_app_writes (day_key TEXT NOT NULL, app_name TEXT NOT NULL, bytes_written INTEGER NOT NULL, PRIMARY KEY (day_key, app_name))")?
@@ -200,6 +219,23 @@ priv fn load_baselines(history: HistoryStore, day: str) -> Map<str, u64> needs {
         .Ok(map) => map,
         .Err(_e) => Map.new<str, u64>(),
     }
+}
+
+priv fn saved_day_bytes(history: HistoryStore, day: str) -> u64 needs { std.sys.Fs } {
+    let queried: Result<Vec<DailyAppWrite>, bsqlite.Error> = try {
+        .Ok(history.query_day(day)?)
+    } catch {
+        e => .Err(e),
+    }
+    let rows: Vec<DailyAppWrite> = match queried {
+        .Ok(list) => list,
+        .Err(_e) => Vec.new<DailyAppWrite>(),
+    }
+    let total: u64 = 0u64
+    for row in rows {
+        total = total.saturating_add(row.bytes_written)
+    }
+    total
 }
 
 priv fn table_exists(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {

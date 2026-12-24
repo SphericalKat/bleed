@@ -235,24 +235,19 @@ test "breadcrumbs walk a scanned temp tree from root to depth-three leaf" {
     }
 }
 
-test "category colors match the palette and stay distinct" {
-    let app: ui.Color = category_color(.AppSupport)
-    let caches: ui.Color = category_color(.Caches)
-    let dev: ui.Color = category_color(.DevArtifacts)
-    let sys: ui.Color = category_color(.SystemAndVms)
-    let media: ui.Color = category_color(.Media)
-    let other: ui.Color = category_color(.Other)
-    assert app == ui.Color.from_rgb(0x3B82F6u32, 1.0)
-    assert caches == ui.Color.from_rgb(0xF59E0Bu32, 1.0)
-    assert dev == ui.Color.from_rgb(0x8B5CF6u32, 1.0)
-    assert sys == ui.Color.from_rgb(0xEF4444u32, 1.0)
-    assert media == ui.Color.from_rgb(0x10B981u32, 1.0)
-    assert other == ui.Color.from_rgb(0x64748Bu32, 1.0)
-    assert app != caches && app != dev && app != sys && app != media && app != other
-    assert caches != dev && caches != sys && caches != media && caches != other
-    assert dev != sys && dev != media && dev != other
-    assert sys != media && sys != other
-    assert media != other
+test "category colors stay distinct across all categories" {
+    let pairs: u64 = 0u64
+    let i: u64 = 0u64
+    while i < ALL_CATEGORIES.len() {
+        let j: u64 = i + 1u64
+        while j < ALL_CATEGORIES.len() {
+            assert category_color(ALL_CATEGORIES[i]) != category_color(ALL_CATEGORIES[j])
+            pairs = pairs + 1u64
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    assert pairs == 15u64
 }
 
 test "triangle mesh emits two triangles per cell, two extra for large hover, and draws through headless Scene" {

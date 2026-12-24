@@ -4,13 +4,6 @@ priv const VERSION_TEXT: str = "bleed 0.1.0\n"
 
 priv const HELP_TEXT: str = "Bleed storage inspector and SSD write monitor.\n\nUsage:\n  bleed [DIR]                                  Open the desktop window for DIR (default: .)\n  bleed scan [DIR] [--top N] [--json]\n                                               Scan DIR and print a storage summary\n  bleed writes [--once] [--interval SEC] [--alert-gb F] [--json]\n                                               Show per-process disk writes\n  bleed --help | -h                            Show this help\n  bleed --version | -V                         Show the version\n\nOptions:\n  --top N         Number of largest files to list (default: 10)\n  --once          Take one write sample and exit\n  --interval SEC  Seconds between write samples (default: 2)\n  --alert-gb F    Daily write alert threshold in GB (default: 5)\n  --json          Print machine-readable JSON\n\nBleed is read-only and never deletes files.\n"
 
-@derive(Eq, Show, Copy)
-priv enum WriteOutput {
-    PrettyJson
-    LineJson
-    Human
-}
-
 @derive(Eq, Show)
 pub enum CliCommand {
     Gui { dir: str }
@@ -18,6 +11,19 @@ pub enum CliCommand {
     Writes { once: bool, interval_sec: u64, interval_explicit: bool, alert_gb: f64, json: bool }
     Help
     Version
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, IoShimSys, LiveIoProbe } {
+        let args: Vec<str> = std.os.args()
+        match parse_cli(args.view_of()) {
+            .Ok(cmd) => run_cli(move cmd),
+            .Err(message) => {
+                std.sys.Stdio.eprintln(message)
+                1u8
+            },
+        }
+    }
 }
 
 pub fn parse_cli(args: [str]) -> Result<CliCommand, str> {
@@ -46,16 +52,142 @@ pub fn parse_cli(args: [str]) -> Result<CliCommand, str> {
     .Ok(.Gui { dir: first.clone() })
 }
 
-pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost, IoShimSys, LiveIoProbe } {
-        let args: Vec<str> = std.os.args()
-        match parse_cli(args.view_of()) {
-            .Ok(cmd) => run_cli(move cmd),
-            .Err(message) => {
-                std.sys.Stdio.eprintln(message)
-                1u8
+@derive(Eq, Show, Copy)
+priv enum WriteOutput {
+    PrettyJson
+    LineJson
+    Human
+}
+
+priv fn run_cli(
+    move cmd: CliCommand,
+) -> u8 needs { ui.WindowHost, IoProbe, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    match move cmd {
+        .Help => if write_stdout(HELP_TEXT) { 0u8 } else { 1u8 },
+        .Version => if write_stdout(VERSION_TEXT) { 0u8 } else { 1u8 },
+        .Gui { dir } => launch_bleed_gui(dir),
+        .Scan { dir, top, json } => run_scan(dir, top, json),
+        .Writes { once, interval_sec, interval_explicit, alert_gb, json } => {
+            run_writes(once, interval_sec, interval_explicit, alert_gb, json)
+        },
+    }
+}
+
+priv fn run_scan(dir: str, top: u64, json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let tree: DirTree = try {
+        scan_directory(dir)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("Could not scan ${dir}. Check that the path exists and is readable.")
+            return 1u8
+        },
+    }
+    let summary: ScanSummary = tree.summarize(top)
+    if json {
+        let encoded: str = try {
+            std.json.format_pretty(std.json.encode(summary))?
+        } catch {
+            std.json.Bad { .. } => {
+                std.sys.Stdio.eprintln("Could not format the scan summary as JSON.")
+                return 1u8
             },
         }
+        return if write_stdout("${encoded}\n") { 0u8 } else { 1u8 }
+    }
+    if write_stdout(format_scan_summary(summary)) { 0u8 } else { 1u8 }
+}
+
+priv fn run_writes(
+    once: bool,
+    interval_sec: u64,
+    interval_explicit: bool,
+    alert_gb: f64,
+    json: bool,
+) -> u8 needs { IoProbe, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let wait: std.time.Duration = if once && !interval_explicit {
+        std.time.millis(200)
+    } else {
+        std.time.seconds(interval_sec.to_i64())
+    }
+    let session: WriteSession = start_write_session(alert_gb, wait)
+
+    if once {
+        let saved_rows: u64 = if session.history.has_pending() {
+            let flushed: Result<u64, bsqlite.Error> = try {
+                .Ok(session.history.flush_now(session.last_sample_ns)?)
+            } catch {
+                e => .Err(e),
+            }
+            match flushed {
+                .Ok(count) => count,
+                .Err(_e) => 0u64,
+            }
+        } else {
+            0u64
+        }
+        let mode: WriteOutput = if json { .PrettyJson } else { .Human }
+        return emit_writes(session.report, mode, session.history, session.day, saved_rows)
+    }
+
+    let mode: WriteOutput = if json { .LineJson } else { .Human }
+    if emit_writes(session.report, mode, session.history, session.day, 0u64) != 0u8 {
+        return 1u8
+    }
+    loop {
+        std.sys.Clock.sleep(std.time.seconds(interval_sec.to_i64()))
+        let now: u64 = std.sys.Clock.now()
+        let (next_report, next_deltas) = session.monitor.sample_now(now)
+        let next_day: str = day_key_from_timestamp(std.sys.Clock.wall())
+        session.history.record_deltas(next_day, next_deltas)
+        let flush_result: Result<bool, bsqlite.Error> = try {
+            .Ok(session.history.maybe_flush(now)?)
+        } catch {
+            e => .Err(e),
+        }
+        let flushed: bool = match flush_result {
+            .Ok(ok) => ok,
+            .Err(_e) => false,
+        }
+        if flushed && !json && !write_stdout("History saved.\n") {
+            return 1u8
+        }
+        if emit_writes(next_report, mode, session.history, next_day, 0u64) != 0u8 {
+            return 1u8
+        }
+    }
+}
+
+priv fn emit_writes(
+    report: WriteReport,
+    mode: WriteOutput,
+    history: HistoryStore,
+    day: str,
+    saved_rows: u64,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    match mode {
+        .PrettyJson => {
+            let encoded: str = try {
+                std.json.format_pretty(std.json.encode(report))?
+            } catch {
+                std.json.Bad { .. } => {
+                    std.sys.Stdio.eprintln("Could not format the write report as JSON.")
+                    return 1u8
+                },
+            }
+            if write_stdout("${encoded}\n") { 0u8 } else { 1u8 }
+        },
+        .LineJson => {
+            let encoded: str = std.json.encode(report)
+            if write_stdout("${encoded}\n") { 0u8 } else { 1u8 }
+        },
+        .Human => {
+            let saved_today: u64 = saved_day_bytes(history, day)
+            let out: str = format_writes_report(report, day, saved_today)
+            if saved_rows > 0u64 {
+                out.push("\nSaved ${saved_rows} history rows.\n")
+            }
+            if write_stdout(out) { 0u8 } else { 1u8 }
+        },
     }
 }
 
@@ -178,243 +310,6 @@ priv fn parse_u64_value(text: str) -> Option<u64> {
 
 priv fn parse_f64_value(text: str) -> Option<f64> {
     try { .Some(std.num.parse_f64(text)?) } catch { std.Malformed { .. } => .None }
-}
-
-priv fn run_cli(
-    move cmd: CliCommand,
-) -> u8 needs { ui.WindowHost, IoProbe, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    match move cmd {
-        .Help => {
-            if write_stdout(HELP_TEXT) { 0u8 } else { 1u8 }
-        },
-        .Version => {
-            if write_stdout(VERSION_TEXT) { 0u8 } else { 1u8 }
-        },
-        .Gui { dir } => launch_bleed_gui(dir),
-        .Scan { dir, top, json } => run_scan(dir, top, json),
-        .Writes { once, interval_sec, interval_explicit, alert_gb, json } => {
-            run_writes(once, interval_sec, interval_explicit, alert_gb, json)
-        },
-    }
-}
-
-priv fn run_scan(dir: str, top: u64, json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let tree: DirTree = try {
-        scan_directory(dir)?
-    } catch {
-        std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("Could not scan ${dir}. Check that the path exists and is readable.")
-            return 1u8
-        },
-    }
-    let summary: ScanSummary = tree.summarize(top)
-    if json {
-        let encoded: str = try {
-            std.json.format_pretty(std.json.encode(summary))?
-        } catch {
-            std.json.Bad { .. } => {
-                std.sys.Stdio.eprintln("Could not format the scan summary as JSON.")
-                return 1u8
-            },
-        }
-        if !write_stdout("${encoded}\n") {
-            return 1u8
-        }
-        return 0u8
-    }
-    if !write_stdout(format_scan_summary(summary)) {
-        return 1u8
-    }
-    0u8
-}
-
-priv fn run_writes(
-    once: bool,
-    interval_sec: u64,
-    interval_explicit: bool,
-    alert_gb: f64,
-    json: bool,
-) -> u8 needs { IoProbe, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    let day: str = day_key_from_timestamp(std.sys.Clock.wall())
-    let history: HistoryStore = HistoryStore.new(default_history_db_path(), DEFAULT_FLUSH_INTERVAL_NS)
-    let baselines: Map<str, u64> = load_baselines(history, day)
-    let monitor: WriteMonitor = WriteMonitor.new(alert_gb)
-    monitor.set_daily_baselines(baselines)
-
-    let wait: std.time.Duration = if once && !interval_explicit {
-        std.time.millis(200)
-    } else {
-        std.time.seconds(interval_sec.to_i64())
-    }
-
-    let (_, _) = monitor.sample_now(std.sys.Clock.now())
-    std.sys.Clock.sleep(wait)
-    let now1: u64 = std.sys.Clock.now()
-    let (report, deltas) = monitor.sample_now(now1)
-    history.record_deltas(day, deltas)
-
-    if once {
-        let saved_rows: u64 = if history.has_pending() {
-            let flushed: Result<u64, bsqlite.Error> = try {
-                .Ok(history.flush_now(now1)?)
-            } catch {
-                e => .Err(e),
-            }
-            match flushed {
-                .Ok(count) => count,
-                .Err(_e) => 0u64,
-            }
-        } else {
-            0u64
-        }
-        let mode: WriteOutput = if json { .PrettyJson } else { .Human }
-        return emit_writes(report, mode, history, day, saved_rows)
-    }
-
-    let first_mode: WriteOutput = if json { .LineJson } else { .Human }
-    if emit_writes(report, first_mode, history, day, 0u64) != 0u8 {
-        return 1u8
-    }
-    loop {
-        std.sys.Clock.sleep(std.time.seconds(interval_sec.to_i64()))
-        let now: u64 = std.sys.Clock.now()
-        let (next_report, next_deltas) = monitor.sample_now(now)
-        let next_day: str = day_key_from_timestamp(std.sys.Clock.wall())
-        history.record_deltas(next_day, next_deltas)
-        let flush_result: Result<bool, bsqlite.Error> = try {
-            .Ok(history.maybe_flush(now)?)
-        } catch {
-            e => .Err(e),
-        }
-        match flush_result {
-            .Ok(true) => {
-                if !json && !write_stdout("History saved.\n") {
-                    return 1u8
-                }
-            },
-            .Ok(false) => (),
-            .Err(_e) => (),
-        }
-        let mode: WriteOutput = if json { .LineJson } else { .Human }
-        if emit_writes(next_report, mode, history, next_day, 0u64) != 0u8 {
-            return 1u8
-        }
-    }
-}
-
-priv fn emit_writes(
-    report: WriteReport,
-    mode: WriteOutput,
-    history: HistoryStore,
-    day: str,
-    saved_rows: u64,
-) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    match mode {
-        .PrettyJson => {
-            let encoded: str = try {
-                std.json.format_pretty(std.json.encode(report))?
-            } catch {
-                std.json.Bad { .. } => {
-                    std.sys.Stdio.eprintln("Could not format the write report as JSON.")
-                    return 1u8
-                },
-            }
-            if !write_stdout("${encoded}\n") {
-                return 1u8
-            }
-            0u8
-        },
-        .LineJson => {
-            let encoded: str = std.json.encode(report)
-            if !write_stdout("${encoded}\n") {
-                return 1u8
-            }
-            0u8
-        },
-        .Human => {
-            let out: str = format_writes_report(report, history, day)
-            if saved_rows > 0u64 {
-                out.push("\nSaved ${saved_rows} history rows.\n")
-            }
-            if !write_stdout(out) {
-                return 1u8
-            }
-            0u8
-        },
-    }
-}
-
-priv fn format_scan_summary(summary: ScanSummary) -> str {
-    let out = ""
-    out.push("Bleed storage scan\n")
-    out.push("Root: ${summary.root_path}\n")
-    out.push("Total: ${format_bytes(summary.total_bytes)} across ${summary.total_files} files and ${summary.total_dirs} folders\n")
-    if summary.skipped_errors > 0u64 {
-        out.push("Skipped: ${summary.skipped_errors} unreadable entries\n")
-    }
-    out.push("\nCategories:\n")
-    if summary.total_bytes == 0u64 {
-        out.push("  No files found.\n")
-    }
-    for cat in summary.categories {
-        if cat.bytes > 0u64 {
-            out.push("  ${cat.label}: ${format_bytes(cat.bytes)} (${format_percent(cat.bytes, summary.total_bytes)})\n")
-        }
-    }
-    out.push("\nLargest files:\n")
-    if summary.top_items.len() == 0u64 {
-        out.push("  No files found.\n")
-    }
-    for i in 0..summary.top_items.len() {
-        let item = summary.top_items[i]
-        out.push("  ${i + 1u64}. ${item.path} (${format_bytes(item.bytes)})\n")
-    }
-    out
-}
-
-priv fn format_writes_report(report: WriteReport, history: HistoryStore, day: str) -> str needs { std.sys.Fs } {
-    let out = ""
-    out.push("Bleed disk writes\n")
-    out.push("Rate: ${format_mb_per_min(report.total_mb_per_min)}\n")
-    out.push("Session writes: ${format_bytes(report.total_session_written_bytes)}\n")
-    out.push("Alert threshold: ${format_alert_gb(report.alert_gb_per_day)} GB/day\n")
-    out.push("Apps above threshold: ${report.alert_count}\n")
-    if report.groups.len() == 0u64 {
-        out.push("\nNo processes sampled.\n")
-    }
-    for i in 0..report.groups.len() {
-        let g = report.groups[i]
-        out.push("\n${g.display_label}\n")
-        out.push("  Rate: ${format_mb_per_min(g.mb_per_min)}\n")
-        out.push("  Session: ${format_bytes(g.session_written_bytes)}\n")
-        out.push("  Today: ${format_bytes(g.daily_written_bytes)}\n")
-        out.push("  Total: ${format_bytes(g.total_written_bytes)}\n")
-        if g.exceeds_alert {
-            out.push("  Alert: above the daily threshold\n")
-        }
-        let proc_count = g.procs.len()
-        let proc_shown = if proc_count > 8u64 { 8u64 } else { proc_count }
-        for j in 0..proc_shown {
-            let p = g.procs[j]
-            let rate: str = format_mb_per_min(bps_to_mb_per_min(p.bytes_per_sec))
-            out.push("    PID ${p.pid}  ${p.name}  ${rate}  total ${format_bytes(p.total_written_bytes)}\n")
-        }
-    }
-    let queried: Result<Vec<DailyAppWrite>, bsqlite.Error> = try {
-        .Ok(history.query_day(day)?)
-    } catch {
-        e => .Err(e),
-    }
-    let rows: Vec<DailyAppWrite> = match queried {
-        .Ok(list) => list,
-        .Err(_e) => Vec.new<DailyAppWrite>(),
-    }
-    let saved_total: u64 = 0u64
-    for row in rows {
-        saved_total = saved_total.saturating_add(row.bytes_written)
-    }
-    out.push("\nSaved today (${day}): ${format_bytes(saved_total)}\n")
-    out
 }
 
 priv fn write_stdout(text: str) -> bool needs { std.sys.Stdio } {

@@ -81,25 +81,6 @@ pub struct ScanSummary {
     pub top_items: Vec<TopItem>
 }
 
-pub fn DirTree.empty(root_path: str) -> DirTree {
-    let name: str = path_leaf(root_path)
-    let category: StorageCategory = classify_path(root_path, name, true)
-    let root: DirNode = DirNode {
-        id: 0u64,
-        parent: NO_NODE_ID,
-        name: name,
-        path: root_path.clone(),
-        bytes: 0u64,
-        file_count: 0u64,
-        is_dir: true,
-        category: category,
-        first_child: 0u64,
-        child_count: 0u64,
-    }
-    let nodes: Vec<DirNode> = [root]
-    DirTree { nodes: nodes, root_id: 0u64, skipped_errors: 0u64 }
-}
-
 pub fn DirTree.node_view(tree: DirTree, id: u64) -> Option<view DirNode> {
     tree.nodes.get_view(id)
 }
@@ -264,71 +245,32 @@ pub fn format_percent(part: u64, whole: u64) -> str {
     "${std.text.fmt_f64_fixed(pct, 1u64)}%"
 }
 
-priv fn category_index(cat: StorageCategory) -> u64 {
-    match cat {
-        .AppSupport => 0u64,
-        .Caches => 1u64,
-        .DevArtifacts => 2u64,
-        .SystemAndVms => 3u64,
-        .Media => 4u64,
-        .Other => 5u64,
+priv fn format_scan_summary(summary: ScanSummary) -> str {
+    let out = ""
+    out.push("Bleed storage scan\n")
+    out.push("Root: ${summary.root_path}\n")
+    out.push("Total: ${format_bytes(summary.total_bytes)} across ${summary.total_files} files and ${summary.total_dirs} folders\n")
+    if summary.skipped_errors > 0u64 {
+        out.push("Skipped: ${summary.skipped_errors} unreadable entries\n")
     }
-}
-
-priv fn is_path_sep(b: u8) -> bool {
-    std.path.is_sep_in(std.path.host_flavor(), b)
-}
-
-priv fn path_leaf(path: str) -> str {
-    let end: u64 = path.len
-    while end > 0u64 && is_path_sep(path.byte(end - 1u64)) {
-        end = end - 1u64
+    out.push("\nCategories:\n")
+    if summary.total_bytes == 0u64 {
+        out.push("  No files found.\n")
     }
-    if end == 0u64 {
-        return path.clone()
-    }
-    let i: u64 = end
-    while i > 0u64 && !is_path_sep(path.byte(i - 1u64)) {
-        i = i - 1u64
-    }
-    path[i..end].clone()
-}
-
-priv fn contains_any(text: str, needles: [str]) -> bool {
-    for needle in needles {
-        if text.contains(needle) {
-            return true
+    for cat in summary.categories {
+        if cat.bytes > 0u64 {
+            out.push("  ${cat.label}: ${format_bytes(cat.bytes)} (${format_percent(cat.bytes, summary.total_bytes)})\n")
         }
     }
-    false
-}
-
-priv fn has_suffix_any(text: str, suffixes: [str]) -> bool {
-    for suffix in suffixes {
-        if text.ends_with(suffix) {
-            return true
-        }
+    out.push("\nLargest files:\n")
+    if summary.top_items.len() == 0u64 {
+        out.push("  No files found.\n")
     }
-    false
-}
-
-priv fn path_has_segment(lpath: str, segment: str) -> bool {
-    let start: u64 = 0u64
-    let i: u64 = 0u64
-    while i <= lpath.len {
-        if i == lpath.len || is_path_sep(lpath.byte(i)) {
-            if i > start && lpath[start..i] == segment {
-                return true
-            }
-            start = i + 1u64
-        }
-        i = i + 1u64
+    for i in 0..summary.top_items.len() {
+        let item = summary.top_items[i]
+        out.push("  ${i + 1u64}. ${item.path} (${format_bytes(item.bytes)})\n")
     }
-    false
-}
-
-priv fn has_named_segment(lpath: str, lname: str, segment: str) -> bool {
-    lname == segment || path_has_segment(lpath, segment)
+    out
 }
 
 priv fn is_system_or_vm(lpath: str, lname: str) -> bool {
@@ -454,4 +396,72 @@ priv fn is_media(lname: str) -> bool {
         ".psd",
     ]
     has_suffix_any(lname, suffixes)
+}
+
+priv fn has_named_segment(lpath: str, lname: str, segment: str) -> bool {
+    lname == segment || path_has_segment(lpath, segment)
+}
+
+priv fn path_has_segment(lpath: str, segment: str) -> bool {
+    let len: u64 = lpath.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= len {
+        if i == len || is_path_sep(lpath.byte(i)) {
+            if i > start && lpath[start..i] == segment {
+                return true
+            }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn contains_any(text: str, needles: [str]) -> bool {
+    for needle in needles {
+        if text.contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_suffix_any(text: str, suffixes: [str]) -> bool {
+    for suffix in suffixes {
+        if text.ends_with(suffix) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn path_leaf(path: str) -> str {
+    let end: u64 = path.len()
+    while end > 0u64 && is_path_sep(path.byte(end - 1u64)) {
+        end = end - 1u64
+    }
+    if end == 0u64 {
+        return path.clone()
+    }
+    let i: u64 = end
+    while i > 0u64 && !is_path_sep(path.byte(i - 1u64)) {
+        i = i - 1u64
+    }
+    path[i..end].clone()
+}
+
+priv fn is_path_sep(b: u8) -> bool {
+    std.path.is_sep_in(std.path.host_flavor(), b)
+}
+
+priv fn category_index(cat: StorageCategory) -> u64 {
+    match cat {
+        .AppSupport => 0u64,
+        .Caches => 1u64,
+        .DevArtifacts => 2u64,
+        .SystemAndVms => 3u64,
+        .Media => 4u64,
+        .Other => 5u64,
+    }
 }
