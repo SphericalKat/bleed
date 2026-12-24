@@ -69,6 +69,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
+echo "==> Fetching Blood dependencies"
+blood pkg fetch
+
 echo "==> Building Bleed ${VERSION}"
 mkdir -p "$ROOT/dist"
 rm -rf "$APP" "$DMG" "$ZIP" "$SUMS"

@@ -13,7 +13,7 @@ jobs:
     runs-on: macos-15
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install pinned Blood 0.0.22
         run: |
@@ -38,6 +38,7 @@ jobs:
         run: |
           export PATH="$HOME/.blood/bin:$PATH"
           blood --version
+          blood pkg fetch
           blood check
           blood test
           blood lint bleed
