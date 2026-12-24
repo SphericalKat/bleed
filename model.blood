@@ -1,0 +1,457 @@
+namespace bleed
+
+pub const NO_NODE_ID: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+@derive(Eq, Hash, Show, std.Json, Copy)
+pub enum StorageCategory {
+    AppSupport
+    Caches
+    DevArtifacts
+    SystemAndVms
+    Media
+    Other
+}
+
+pub const ALL_CATEGORIES: [StorageCategory; 6] = [
+    .AppSupport,
+    .Caches,
+    .DevArtifacts,
+    .SystemAndVms,
+    .Media,
+    .Other,
+]
+
+pub fn StorageCategory.label(cat: StorageCategory) -> str {
+    match cat {
+        .AppSupport => "App Support",
+        .Caches => "Caches",
+        .DevArtifacts => "Dev Artifacts",
+        .SystemAndVms => "System & VMs",
+        .Media => "Media",
+        .Other => "Other",
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DirNode {
+    pub id: u64
+    pub parent: u64
+    pub name: str
+    pub path: str
+    pub bytes: u64
+    pub file_count: u64
+    pub is_dir: bool
+    pub category: StorageCategory
+    pub first_child: u64
+    pub child_count: u64
+}
+
+pub struct DirTree {
+    pub nodes: Vec<DirNode>
+    pub root_id: u64
+    pub skipped_errors: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CategoryTotal {
+    pub category: StorageCategory
+    pub label: str
+    pub bytes: u64
+    pub file_count: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TopItem {
+    pub node_id: u64
+    pub path: str
+    pub name: str
+    pub bytes: u64
+    pub is_dir: bool
+    pub category: StorageCategory
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ScanSummary {
+    pub root_path: str
+    pub total_bytes: u64
+    pub total_files: u64
+    pub total_dirs: u64
+    pub skipped_errors: u64
+    pub categories: Vec<CategoryTotal>
+    pub top_items: Vec<TopItem>
+}
+
+pub fn DirTree.empty(root_path: str) -> DirTree {
+    let name: str = path_leaf(root_path)
+    let category: StorageCategory = classify_path(root_path, name, true)
+    let root: DirNode = DirNode {
+        id: 0u64,
+        parent: NO_NODE_ID,
+        name: name,
+        path: root_path.clone(),
+        bytes: 0u64,
+        file_count: 0u64,
+        is_dir: true,
+        category: category,
+        first_child: 0u64,
+        child_count: 0u64,
+    }
+    let nodes: Vec<DirNode> = [root]
+    DirTree { nodes: nodes, root_id: 0u64, skipped_errors: 0u64 }
+}
+
+pub fn DirTree.node_view(tree: DirTree, id: u64) -> Option<view DirNode> {
+    tree.nodes.get_view(id)
+}
+
+pub fn DirTree.total_bytes(tree: DirTree) -> u64 {
+    match tree.node_view(tree.root_id) {
+        .Some(root) => root.bytes,
+        .None => 0u64,
+    }
+}
+
+pub fn DirTree.summarize(tree: DirTree, top_n: u64) -> ScanSummary {
+    let root_path: str = match tree.node_view(tree.root_id) {
+        .Some(root) => root.path.clone(),
+        .None => "",
+    }
+    let total_bytes: u64 = tree.total_bytes()
+    let cat_bytes: [u64; 6] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let cat_files: [u64; 6] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let total_files: u64 = 0u64
+    let total_dirs: u64 = 0u64
+    let files: Vec<TopItem> = Vec.with_capacity(tree.nodes.len())
+    for node in tree.nodes {
+        if node.is_dir {
+            total_dirs = total_dirs.saturating_add(1u64)
+            continue
+        }
+        total_files = total_files.saturating_add(1u64)
+        let idx: u64 = category_index(node.category)
+        cat_bytes[idx] = cat_bytes[idx].saturating_add(node.bytes)
+        cat_files[idx] = cat_files[idx].saturating_add(1u64)
+        files.push(TopItem {
+            node_id: node.id,
+            path: node.path.clone(),
+            name: node.name.clone(),
+            bytes: node.bytes,
+            is_dir: false,
+            category: node.category,
+        })
+    }
+    files.sort_by(|a: TopItem, b: TopItem| -> std.Ordering {
+        if a.bytes > b.bytes {
+            .Less
+        } else if a.bytes < b.bytes {
+            .Greater
+        } else {
+            a.path.cmp(b.path)
+        }
+    })
+    if files.len() > top_n {
+        files.truncate(top_n)
+    }
+    let categories: Vec<CategoryTotal> = Vec.with_capacity(6u64)
+    for cat in ALL_CATEGORIES {
+        let idx: u64 = category_index(cat)
+        categories.push(CategoryTotal {
+            category: cat,
+            label: cat.label(),
+            bytes: cat_bytes[idx],
+            file_count: cat_files[idx],
+        })
+    }
+    categories.sort_by(|a: CategoryTotal, b: CategoryTotal| -> std.Ordering {
+        if a.bytes > b.bytes {
+            .Less
+        } else if a.bytes < b.bytes {
+            .Greater
+        } else {
+            a.label.cmp(b.label)
+        }
+    })
+    ScanSummary {
+        root_path: root_path,
+        total_bytes: total_bytes,
+        total_files: total_files,
+        total_dirs: total_dirs,
+        skipped_errors: tree.skipped_errors,
+        categories: categories,
+        top_items: files,
+    }
+}
+
+pub fn DirTree.top_children(tree: DirTree, parent_id: u64, limit: u64) -> Vec<TopItem> {
+    let parent: view DirNode = match tree.node_view(parent_id) {
+        .Some(n) => n,
+        .None => return Vec.new(),
+    }
+    let first: u64 = parent.first_child
+    let count: u64 = parent.child_count
+    if limit == 0u64 || !parent.is_dir || count == 0u64 {
+        return Vec.new()
+    }
+    let end: u64 = first.saturating_add(count)
+    let bound: u64 = if end < tree.nodes.len() { end } else { tree.nodes.len() }
+    let want: u64 = if count < limit { count } else { limit }
+    let out: Vec<TopItem> = Vec.with_capacity(want)
+    let i: u64 = first
+    while i < bound && out.len() < limit {
+        let child: view DirNode = tree.nodes[i]
+        out.push(TopItem {
+            node_id: child.id,
+            path: child.path.clone(),
+            name: child.name.clone(),
+            bytes: child.bytes,
+            is_dir: child.is_dir,
+            category: child.category,
+        })
+        i = i + 1u64
+    }
+    out
+}
+
+/// Classify a filesystem path and entry name into a StorageCategory.
+pub fn classify_path(path: str, name: str, is_dir: bool) -> StorageCategory {
+    let lpath: str = std.text.ascii_lower_str(path)
+    let lname: str = std.text.ascii_lower_str(name)
+    if is_system_or_vm(lpath, lname) {
+        return .SystemAndVms
+    }
+    if is_cache(lpath, lname) {
+        return .Caches
+    }
+    if is_app_support(lpath, lname) {
+        return .AppSupport
+    }
+    if is_dev_artifact(lpath, lname, is_dir) {
+        return .DevArtifacts
+    }
+    if !is_dir && is_media(lname) {
+        return .Media
+    }
+    .Other
+}
+
+/// Format byte counts using binary 1024 units ("0 B", "512 B", "4.2 KB", "18.4 MB", "2.15 GB", "1.02 TB").
+pub fn format_bytes(bytes: u64) -> str {
+    if bytes < 1024u64 {
+        return "${bytes} B"
+    }
+    let kb: f64 = 1024.0
+    if bytes < 1024u64 * 1024u64 {
+        return "${std.text.fmt_f64_fixed(bytes.to_f64() / kb, 1u64)} KB"
+    }
+    if bytes < 1024u64 * 1024u64 * 1024u64 {
+        return "${std.text.fmt_f64_fixed(bytes.to_f64() / (kb * kb), 1u64)} MB"
+    }
+    if bytes < 1024u64 * 1024u64 * 1024u64 * 1024u64 {
+        return "${std.text.fmt_f64_fixed(bytes.to_f64() / (kb * kb * kb), 2u64)} GB"
+    }
+    "${std.text.fmt_f64_fixed(bytes.to_f64() / (kb * kb * kb * kb), 2u64)} TB"
+}
+
+/// Format `part / whole` as a percentage with one decimal place (for example "42.3%", or "0.0%" when whole == 0).
+pub fn format_percent(part: u64, whole: u64) -> str {
+    if whole == 0u64 {
+        return "0.0%"
+    }
+    if part >= whole {
+        return "100.0%"
+    }
+    let pct: f64 = (part.to_f64() * 100.0) / whole.to_f64()
+    "${std.text.fmt_f64_fixed(pct, 1u64)}%"
+}
+
+priv fn category_index(cat: StorageCategory) -> u64 {
+    match cat {
+        .AppSupport => 0u64,
+        .Caches => 1u64,
+        .DevArtifacts => 2u64,
+        .SystemAndVms => 3u64,
+        .Media => 4u64,
+        .Other => 5u64,
+    }
+}
+
+priv fn is_path_sep(b: u8) -> bool {
+    std.path.is_sep_in(std.path.host_flavor(), b)
+}
+
+priv fn path_leaf(path: str) -> str {
+    let end: u64 = path.len
+    while end > 0u64 && is_path_sep(path.byte(end - 1u64)) {
+        end = end - 1u64
+    }
+    if end == 0u64 {
+        return path.clone()
+    }
+    let i: u64 = end
+    while i > 0u64 && !is_path_sep(path.byte(i - 1u64)) {
+        i = i - 1u64
+    }
+    path[i..end].clone()
+}
+
+priv fn contains_any(text: str, needles: [str]) -> bool {
+    for needle in needles {
+        if text.contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_suffix_any(text: str, suffixes: [str]) -> bool {
+    for suffix in suffixes {
+        if text.ends_with(suffix) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn path_has_segment(lpath: str, segment: str) -> bool {
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= lpath.len {
+        if i == lpath.len || is_path_sep(lpath.byte(i)) {
+            if i > start && lpath[start..i] == segment {
+                return true
+            }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn has_named_segment(lpath: str, lname: str, segment: str) -> bool {
+    lname == segment || path_has_segment(lpath, segment)
+}
+
+priv fn is_system_or_vm(lpath: str, lname: str) -> bool {
+    let keywords: [str] = [
+        "private/var/vm",
+        "virtual machines",
+        "coresimulator",
+        "devicesupport",
+        "docker",
+        "orbstack",
+        "colima",
+        "parallels",
+        ".lima",
+        "utm.app",
+    ]
+    if contains_any(lpath, keywords) || contains_any(lname, keywords) {
+        return true
+    }
+    if has_named_segment(lpath, lname, "lima") || has_named_segment(lpath, lname, "utm") {
+        return true
+    }
+    let suffixes: [str] = [
+        ".qcow2",
+        ".vmdk",
+        ".vdi",
+        ".ipsw",
+        ".dmg",
+        ".iso",
+        ".sparseimage",
+        ".sparsebundle",
+    ]
+    has_suffix_any(lname, suffixes)
+}
+
+priv fn is_cache(lpath: str, lname: str) -> bool {
+    let keywords: [str] = [
+        "library/caches",
+        "ms-playwright",
+        "puppeteer",
+        "huggingface/hub",
+        ".ollama",
+        "uv/cache",
+        ".npm",
+        ".pnpm-store",
+        ".yarn/cache",
+        "pip/cache",
+        "go-build",
+        ".cargo/registry",
+        "deriveddata",
+        "gpucache",
+        "code cache",
+    ]
+    if contains_any(lpath, keywords) || contains_any(lname, keywords) {
+        return true
+    }
+    has_named_segment(lpath, lname, "caches") || has_named_segment(lpath, lname, ".cache")
+}
+
+priv fn is_app_support(lpath: str, lname: str) -> bool {
+    let keywords: [str] = [
+        "library/application support",
+        "library/containers",
+        "library/group containers",
+        "library/saved application state",
+        "library/logs",
+        ".local/share",
+    ]
+    contains_any(lpath, keywords) || contains_any(lname, keywords)
+}
+
+priv fn is_dev_artifact(lpath: str, lname: str, is_dir: bool) -> bool {
+    let segments: [str] = [
+        "node_modules",
+        "target",
+        ".blood",
+        ".build",
+        "build",
+        "dist",
+        ".next",
+        ".turbo",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".venv",
+        "venv",
+        ".gradle",
+        "pods",
+        ".git",
+    ]
+    for segment in segments {
+        if has_named_segment(lpath, lname, segment) {
+            return true
+        }
+    }
+    if !is_dir {
+        let suffixes: [str] = [".o", ".a", ".rlib"]
+        if has_suffix_any(lname, suffixes) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_media(lname: str) -> bool {
+    let suffixes: [str] = [
+        ".mp4",
+        ".mov",
+        ".mkv",
+        ".webm",
+        ".avi",
+        ".mp3",
+        ".flac",
+        ".wav",
+        ".m4a",
+        ".aac",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".gif",
+        ".webp",
+        ".heic",
+        ".tiff",
+        ".psd",
+    ]
+    has_suffix_any(lname, suffixes)
+}
