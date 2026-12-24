@@ -1,0 +1,295 @@
+namespace bleed
+
+priv const MIB: u64 = 1_048_576u64
+
+priv layer FixedIoProbe(batch: Vec<ProcIoSample>): IoProbe {
+    fn sample_processes() -> Vec<ProcIoSample> {
+        batch.clone()
+    }
+}
+
+priv fn sample(pid: i32, name: str, written: u64) -> ProcIoSample {
+    ProcIoSample {
+        pid,
+        name: name.clone(),
+        bytes_read: 1024u64,
+        bytes_written: written,
+    }
+}
+
+priv fn group_index(report: WriteReport, name: str) -> Option<u64> {
+    for i in 0..report.groups.len() {
+        if report.groups[i].group_name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+test "WriteMonitor groups helper processes, computes deltas, and raises alerts" {
+    let batch0: Vec<ProcIoSample> = [
+        sample(101i32, "Helium Helper (Renderer)", 10_000_000u64),
+        sample(102i32, "Helium Helper (GPU)", 5_000_000u64),
+        sample(103i32, "Helium Helper (Plugin)", 2_000_000u64),
+        sample(200i32, "clean_daemon", 1_000_000u64),
+    ]
+    let batch1: Vec<ProcIoSample> = [
+        sample(101i32, "Helium Helper (Renderer)", 429_430_400u64),
+        sample(102i32, "Helium Helper (GPU)", 214_715_200u64),
+        sample(103i32, "Helium Helper (Plugin)", 106_857_600u64),
+        sample(200i32, "clean_daemon", 1_524_288u64),
+    ]
+
+    let m = WriteMonitor.new(5.0)
+    assert m.alert_gb_per_day() == 5.0
+    let t0: u64 = 1_000_000_000u64
+    let t1: u64 = 11_000_000_000u64
+
+    let (r0, d0) = provide { FixedIoProbe(batch0) } { m.sample_now(t0) }
+    assert d0.len() == 0u64
+    assert r0.sample_interval_ms == 0u64
+    assert r0.total_bytes_per_sec == 0u64
+    assert r0.alert_count == 0u64
+    assert r0.groups.len() == 2u64
+    assert r0.groups[0].group_name == "Helium Helper"
+    assert r0.groups[0].bytes_per_sec == 0u64
+    assert r0.groups[0].session_written_bytes == 0u64
+    assert r0.groups[0].total_written_bytes == 17_000_000u64
+    assert r0.groups[1].group_name == "clean_daemon"
+    assert r0.groups[1].session_written_bytes == 0u64
+
+    let (r1, d1) = provide { FixedIoProbe(batch1) } { m.sample_now(t1) }
+    assert r1.sample_interval_ms == 10_000u64
+    assert r1.alert_gb_per_day == 5.0
+    assert r1.groups.len() == 2u64
+    assert r1.groups[0].group_name == "Helium Helper"
+    assert r1.groups[1].group_name == "clean_daemon"
+
+    let hi = group_index(r1, "Helium Helper") ?? 999u64
+    assert hi < r1.groups.len()
+    let helium = r1.groups[hi]
+    assert helium.display_label == "Helium Helper (3 procs)"
+    assert helium.proc_count == 3u64
+    assert helium.procs.len() == 3u64
+    assert helium.bytes_per_sec == 73_400_320u64
+    assert helium.mb_per_min == 4200.0
+    assert helium.projected_gb_per_day == 5906.25
+    assert helium.session_written_bytes == 734_003_200u64
+    assert helium.daily_written_bytes == 734_003_200u64
+    assert helium.total_written_bytes == 751_003_200u64
+    assert helium.exceeds_alert
+    assert helium.procs[0].pid == 101i32
+    assert helium.procs[0].name == "Helium Helper (Renderer)"
+    assert helium.procs[0].bytes_per_sec == 41_943_040u64
+    assert helium.procs[0].session_written_bytes == 419_430_400u64
+    assert helium.procs[0].total_written_bytes == 429_430_400u64
+    assert helium.procs[0].total_read_bytes == 1024u64
+    assert helium.procs[1].pid == 102i32
+    assert helium.procs[1].bytes_per_sec == 20_971_520u64
+    assert helium.procs[1].session_written_bytes == 209_715_200u64
+    assert helium.procs[2].pid == 103i32
+    assert helium.procs[2].bytes_per_sec == 10_485_760u64
+    assert helium.procs[2].session_written_bytes == 104_857_600u64
+
+    let ci = group_index(r1, "clean_daemon") ?? 999u64
+    assert ci < r1.groups.len()
+    let clean = r1.groups[ci]
+    assert clean.display_label == "clean_daemon"
+    assert clean.proc_count == 1u64
+    assert clean.procs.len() == 1u64
+    assert clean.bytes_per_sec == 52_428u64
+    assert clean.session_written_bytes == 524_288u64
+    assert clean.daily_written_bytes == 524_288u64
+    assert clean.total_written_bytes == 1_524_288u64
+    assert !clean.exceeds_alert
+    assert format_mb_per_min(clean.mb_per_min) == "3.0 MB/min"
+
+    assert r1.total_bytes_per_sec == 73_452_748u64
+    assert format_mb_per_min(r1.total_mb_per_min) == "4203.0 MB/min"
+    assert r1.total_session_written_bytes == 734_527_488u64
+    assert r1.alert_count == 1u64
+    assert d1.len() == 2u64
+    assert d1.get_cloned_str("Helium Helper") == .Some(734_003_200u64)
+    assert d1.get_cloned_str("clean_daemon") == .Some(524_288u64)
+
+    assert format_mb_per_min(0.0) == "0.0 MB/min"
+    assert format_mb_per_min(14.2) == "14.2 MB/min"
+    assert format_mb_per_min(-5.0) == "0.0 MB/min"
+    assert format_mb_per_min(std.f64.NAN) == "0.0 MB/min"
+
+    assert normalize_group_name("Helium Helper (Renderer)") == "Helium Helper"
+    assert normalize_group_name("Helium Helper (GPU)") == "Helium Helper"
+    assert normalize_group_name("Code Helper (Plugin)") == "Code Helper"
+    assert normalize_group_name("  Foo Helper (GPU)  ") == "Foo Helper"
+    assert normalize_group_name("App Helper (Beta)") == "App Helper"
+    assert normalize_group_name("clean_daemon") == "clean_daemon"
+    assert normalize_group_name("Safari") == "Safari"
+    assert normalize_group_name("App (Beta)") == "App (Beta)"
+
+    let m2 = WriteMonitor.new(0.0)
+    assert m2.alert_gb_per_day() == DEFAULT_ALERT_GB_PER_DAY
+    let baselines: Map<str, u64> = Map.new<str, u64>()
+    baselines.insert("clean_daemon", 6_000_000_000u64)
+    m2.set_daily_baselines(baselines)
+    let clean_only: Vec<ProcIoSample> = [sample(200i32, "clean_daemon", 1_000_000u64)]
+    let (rb, db) = m2.ingest_samples(clean_only, t0)
+    assert db.len() == 0u64
+    assert rb.groups.len() == 1u64
+    assert rb.groups[0].session_written_bytes == 0u64
+    assert rb.groups[0].daily_written_bytes == 6_000_000_000u64
+    assert rb.groups[0].exceeds_alert
+    m2.set_alert_gb_per_day(100.0)
+    assert m2.alert_gb_per_day() == 100.0
+}
+
+test "WriteMonitor keeps group session writes across exits and PID counter resets" {
+    let t0: u64 = 1_000_000_000u64
+    let t1: u64 = t0 + 10_000_000_000u64
+    let t2: u64 = t1 + 10_000_000_000u64
+    let t3: u64 = t2 + 10_000_000_000u64
+
+    let b0: Vec<ProcIoSample> = [
+        sample(101i32, "Helium Helper (Renderer)", 0u64),
+        sample(102i32, "Helium Helper (GPU)", 0u64),
+        sample(103i32, "Helium Helper (Plugin)", 0u64),
+    ]
+    let b1: Vec<ProcIoSample> = [
+        sample(101i32, "Helium Helper (Renderer)", 100u64 * MIB),
+        sample(102i32, "Helium Helper (GPU)", 100u64 * MIB),
+        sample(103i32, "Helium Helper (Plugin)", 100u64 * MIB),
+    ]
+    let b2: Vec<ProcIoSample> = [
+        sample(101i32, "Helium Helper (Renderer)", 150u64 * MIB),
+        sample(102i32, "Helium Helper (GPU)", 1u64 * MIB),
+    ]
+    let b3: Vec<ProcIoSample> = [
+        sample(101i32, "Helium Helper (Renderer)", 150u64 * MIB),
+        sample(102i32, "Helium Helper (GPU)", 3u64 * MIB),
+        sample(103i32, "Helium Helper (Utility)", 120u64 * MIB),
+    ]
+
+    let m = WriteMonitor.new(5.0)
+    let (r0, _) = m.ingest_samples(b0, t0)
+    assert r0.groups.len() == 1u64
+
+    let (r1, d1) = m.ingest_samples(b1, t1)
+    assert r1.groups.len() == 1u64
+    assert r1.groups[0].proc_count == 3u64
+    assert r1.groups[0].bytes_per_sec == 30u64 * MIB
+    assert r1.groups[0].session_written_bytes == 300u64 * MIB
+    assert d1.get_cloned_str("Helium Helper") == .Some(300u64 * MIB)
+
+    let (r2, d2) = m.ingest_samples(b2, t2)
+    assert r2.groups.len() == 1u64
+    assert r2.groups[0].proc_count == 2u64
+    assert r2.groups[0].display_label == "Helium Helper (2 procs)"
+    assert r2.groups[0].bytes_per_sec == 5u64 * MIB
+    assert r2.groups[0].session_written_bytes == 350u64 * MIB
+    assert r2.groups[0].total_written_bytes == 151u64 * MIB
+    assert r2.total_session_written_bytes == 350u64 * MIB
+    assert d2.get_cloned_str("Helium Helper") == .Some(50u64 * MIB)
+
+    let (r3, d3) = m.ingest_samples(b3, t3)
+    assert r3.groups.len() == 1u64
+    assert r3.groups[0].proc_count == 3u64
+    assert r3.groups[0].bytes_per_sec == (2u64 * MIB) / 10u64
+    assert r3.groups[0].session_written_bytes == 352u64 * MIB
+    assert r3.total_session_written_bytes == 352u64 * MIB
+    assert d3.get_cloned_str("Helium Helper") == .Some(2u64 * MIB)
+}
+
+test "HistoryStore batches deltas, flushes once per interval, and persists totals" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bleed-history-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path = tmp.join("history.db")?
+        let store = HistoryStore.new(db_path, DEFAULT_FLUSH_INTERVAL_NS)
+        assert store.flush_interval_ns == 300_000_000_000u64
+        assert store.flush_count == 0u64
+        assert !store.has_pending()
+
+        let d1: Map<str, u64> = Map.new<str, u64>()
+        d1.insert("Helium Helper", 100u64 * MIB)
+        d1.insert("clean_daemon", 5u64 * MIB)
+        store.record_deltas("2026-12-24", d1)
+        assert store.has_pending()
+
+        assert !store.maybe_flush(100_000_000_000u64)?
+        assert store.flush_count == 0u64
+        assert !std.sys.Fs.exists(store.db_path)?
+        assert store.has_pending()
+
+        assert store.maybe_flush(300_000_000_000u64)?
+        assert store.flush_count == 1u64
+        assert store.last_flush_ns == 300_000_000_000u64
+        assert !store.has_pending()
+
+        let d2: Map<str, u64> = Map.new<str, u64>()
+        d2.insert("Helium Helper", 50u64 * MIB)
+        d2.insert("clean_daemon", 1u64 * MIB)
+        store.record_deltas("2026-12-24", d2)
+        let d3: Map<str, u64> = Map.new<str, u64>()
+        d3.insert("Helium Helper", 7u64 * MIB)
+        store.record_deltas("2026-12-25", d3)
+
+        let flushed = store.flush_now(1_000_000_000_000u64)?
+        assert flushed == 3u64
+        assert store.flush_count == 2u64
+        assert store.last_flush_ns == 1_000_000_000_000u64
+        assert !store.has_pending()
+
+        let noop = store.flush_now(1_000_000_000_001u64)?
+        assert noop == 0u64
+        assert store.flush_count == 2u64
+
+        let day_map = store.load_day_map("2026-12-24")?
+        assert day_map.len() == 2u64
+        assert day_map.get_cloned_str("Helium Helper") == .Some(150u64 * MIB)
+        assert day_map.get_cloned_str("clean_daemon") == .Some(6u64 * MIB)
+
+        let rows = store.query_day("2026-12-24")?
+        assert rows.len() == 2u64
+        assert rows[0].day_key == "2026-12-24"
+        assert rows[0].app_name == "Helium Helper"
+        assert rows[0].bytes_written == 150u64 * MIB
+        assert rows[1].day_key == "2026-12-24"
+        assert rows[1].app_name == "clean_daemon"
+        assert rows[1].bytes_written == 6u64 * MIB
+
+        let other_rows = store.query_day("2026-12-25")?
+        assert other_rows.len() == 1u64
+        assert other_rows[0].app_name == "Helium Helper"
+        assert other_rows[0].bytes_written == 7u64 * MIB
+
+        let empty_map = store.load_day_map("1999-01-01")?
+        assert empty_map.len() == 0u64
+        let empty_rows = store.query_day("1999-01-01")?
+        assert empty_rows.len() == 0u64
+
+        let ghost_path = tmp.join("missing.db")?
+        let ghost = HistoryStore.new(ghost_path, DEFAULT_FLUSH_INTERVAL_NS)
+        let ghost_map = ghost.load_day_map("2026-12-24")?
+        assert ghost_map.len() == 0u64
+        let ghost_rows = ghost.query_day("2026-12-24")?
+        assert ghost_rows.len() == 0u64
+        assert !std.sys.Fs.exists(ghost_path)?
+    }
+}
+
+test "LiveIoProbe samples running processes through the native shim" {
+    provide { IoShimSys, LiveIoProbe } {
+        let samples = IoProbe.sample_processes()
+        assert samples.len() > 0u64
+        assert samples[0].pid > 0i32
+        assert samples[0].name.len() > 0u64
+    }
+}
+
+test "day_key_from_timestamp formats UTC civil dates" {
+    assert day_key_from_timestamp(std.time.Timestamp { ns: 0i64 }) == "1970-01-01"
+    assert day_key_from_timestamp(std.time.Timestamp { ns: -1i64 }) == "1970-01-01"
+    assert day_key_from_timestamp(std.time.Timestamp { ns: 1_709_164_800_000_000_000i64 }) == "2024-02-29"
+    assert day_key_from_timestamp(std.time.Timestamp { ns: 1_798_070_400_000_000_000i64 }) == "2026-12-24"
+    assert day_key_from_timestamp(std.time.Timestamp { ns: 1_798_156_799_000_000_000i64 }) == "2026-12-24"
+    assert day_key_from_timestamp(std.time.Timestamp { ns: 1_798_156_800_000_000_000i64 }) == "2026-12-25"
+}

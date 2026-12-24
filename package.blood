@@ -7,4 +7,10 @@ Package {
         Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
     ]
+    ffi: Ffi {
+        symbols: ["bleed_io_*"]
+        common: Link {
+            c_sources: ["io_shim.c"]
+        }
+    }
 }
