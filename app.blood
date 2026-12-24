@@ -1,0 +1,678 @@
+namespace bleed
+
+priv const TREEMAP_MAX_CELLS: u64 = 512u64
+priv const TREEMAP_DEFAULT_W: f32 = 820.0
+priv const TREEMAP_DEFAULT_H: f32 = 540.0
+priv const SIDEBAR_TOP_ITEMS: u64 = 12u64
+priv const MAX_VISIBLE_GROUPS: u64 = 60u64
+priv const MAX_VISIBLE_PROCS: u64 = 32u64
+priv const MIN_ALERT_GB: f64 = 1.0
+priv const MAX_ALERT_GB: f64 = 200.0
+
+@derive(Eq, Show, Copy)
+pub enum ActiveTab {
+    Storage
+    Writes
+}
+
+@derive(Eq, Show)
+pub enum AppMsg {
+    SwitchTab(ActiveTab)
+    DrillNode(u64)
+    NavigateUp
+    HoverTreemap { x: f32, y: f32, w: f32, h: f32 }
+    ClickTreemap { x: f32, y: f32, w: f32, h: f32 }
+    LeaveTreemap
+    RefreshWrites
+    StartLive
+    SampleWritesTick
+    AdjustAlertGb(i64)
+    ToggleGroupExpand(str)
+    FlushHistory
+    Quit
+}
+
+pub struct AppState {
+    pub tree: DirTree
+    pub summary: ScanSummary
+    pub tab: ActiveTab
+    pub current_root_id: u64
+    pub selected_node: Option<u64>
+    pub hovered_node: Option<u64>
+    pub cells: Vec<TreemapCell>
+    pub treemap_w: f32
+    pub treemap_h: f32
+    pub report: WriteReport
+    pub monitor: WriteMonitor
+    pub history: HistoryStore
+    pub expanded_groups: Set<str>
+    pub status: str
+    pub live_polling: bool = false
+}
+
+pub fn AppState.new(
+    tree: DirTree,
+    initial_report: WriteReport,
+    monitor: WriteMonitor,
+    history: HistoryStore,
+) -> AppState {
+    let summary: ScanSummary = tree.summarize(0u64)
+    let cells: Vec<TreemapCell> = layout_treemap(
+        tree,
+        tree.root_id,
+        TreemapRect { x: 0.0, y: 0.0, w: TREEMAP_DEFAULT_W, h: TREEMAP_DEFAULT_H },
+        TREEMAP_MAX_CELLS,
+    )
+    AppState {
+        tree: tree.clone(),
+        summary: summary,
+        tab: .Storage,
+        current_root_id: tree.root_id,
+        selected_node: .None,
+        hovered_node: .None,
+        cells: cells,
+        treemap_w: TREEMAP_DEFAULT_W,
+        treemap_h: TREEMAP_DEFAULT_H,
+        report: initial_report.clone(),
+        monitor: monitor.clone(),
+        history: history.clone(),
+        expanded_groups: Set.new<str>(),
+        status: "",
+        live_polling: false,
+    }
+}
+
+pub fn draw_app(s: AppState, mut v: ui.View<AppMsg>) {
+    let theme: ui.Theme = ui.Theme.dark()
+    v.col(
+        "app",
+        ui.Box {
+            w: .Fill,
+            h: .Fill,
+            gap: 8.0,
+            style: v.style(ui.Style { bg: .Some(theme.bg), pad: ui.Insets.all(12.0) }),
+        },
+        |mut v| {
+            v.key(.Char { ch: 113u32 }, ui.Mods {}, .Quit)
+            v.key(.Char { ch: 49u32 }, ui.Mods {}, .SwitchTab(.Storage))
+            v.key(.Char { ch: 50u32 }, ui.Mods {}, .SwitchTab(.Writes))
+            if s.tab is .Storage {
+                v.key(.Backspace, ui.Mods {}, .NavigateUp)
+                v.key(.Escape, ui.Mods {}, .NavigateUp)
+            }
+            if s.tab is .Writes {
+                v.key(.Char { ch: 114u32 }, ui.Mods {}, .RefreshWrites)
+            }
+            draw_top_bar(s, mut v, theme)
+            match s.tab {
+                .Storage => draw_storage_tab(s, mut v, theme),
+                .Writes => draw_writes_tab(s, mut v, theme),
+            }
+        },
+    )
+}
+
+pub fn step_app(
+    mut s: AppState,
+    move msg: AppMsg,
+    move cmds: ui.Cmds<AppMsg>,
+) -> ui.Cmds<AppMsg> needs { IoProbe, std.sys.Clock, std.sys.Fs } {
+    match move msg {
+        .SwitchTab(tab) => s.tab = tab,
+        .DrillNode(id) => drill_node(mut s, id),
+        .NavigateUp => navigate_up(mut s),
+        .HoverTreemap { x, y, w, h } => {
+            ensure_treemap_size(mut s, w, h)
+            s.hovered_node = hit_test(s.cells.view_of(), x, y)
+        },
+        .ClickTreemap { x, y, w, h } => {
+            ensure_treemap_size(mut s, w, h)
+            match hit_test(s.cells.view_of(), x, y) {
+                .Some(id) => {
+                    match s.tree.node_view(id) {
+                        .Some(node) => {
+                            if node.is_dir && node.child_count > 0u64 {
+                                drill_node(mut s, id)
+                            } else {
+                                s.selected_node = .Some(id)
+                            }
+                        },
+                        .None => (),
+                    }
+                },
+                .None => (),
+            }
+        },
+        .LeaveTreemap => s.hovered_node = .None,
+        .RefreshWrites => sample_writes(mut s),
+        .StartLive => {
+            if !s.live_polling {
+                s.live_polling = true
+                sample_writes(mut s)
+                cmds.after(std.time.seconds(2), .SampleWritesTick)
+            }
+        },
+        .SampleWritesTick => {
+            sample_writes(mut s)
+            if s.live_polling {
+                cmds.after(std.time.seconds(2), .SampleWritesTick)
+            }
+        },
+        .AdjustAlertGb(delta) => {
+            let next: f64 = std.num.clamp(
+                s.monitor.alert_gb_per_day() + delta.to_f64(),
+                MIN_ALERT_GB,
+                MAX_ALERT_GB,
+            )
+            s.monitor.set_alert_gb_per_day(next)
+            s.report.alert_gb_per_day = next
+            let alert_count: u64 = 0u64
+            for g in mut s.report.groups {
+                let exceeds: bool = g.projected_gb_per_day >= next
+                    || (g.daily_written_bytes.to_f64() / BYTES_PER_GB_F64) >= next
+                g.exceeds_alert = exceeds
+                if exceeds {
+                    alert_count += 1u64
+                }
+            }
+            s.report.alert_count = alert_count
+            s.status = "Alert threshold set to ${format_alert_gb(next)} GB/day"
+        },
+        .ToggleGroupExpand(name) => {
+            if s.expanded_groups.contains(name) {
+                s.expanded_groups.remove(name)
+            } else {
+                s.expanded_groups.insert(name)
+            }
+        },
+        .FlushHistory => flush_history(mut s),
+        .Quit => cmds.quit(),
+    }
+    cmds
+}
+
+@inline
+pub fn launch_bleed_gui(
+    dir: str,
+) -> u8 needs { ui.WindowHost, IoProbe, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let tree: DirTree = try {
+        scan_directory(dir)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("Could not scan ${dir}. Check that the path exists and is readable.")
+            return 1u8
+        },
+    }
+    let day: str = day_key_from_timestamp(std.sys.Clock.wall())
+    let history: HistoryStore = HistoryStore.new(default_history_db_path(), DEFAULT_FLUSH_INTERVAL_NS)
+    let baselines: Map<str, u64> = load_baselines(history, day)
+    let monitor: WriteMonitor = WriteMonitor.new(DEFAULT_ALERT_GB_PER_DAY)
+    monitor.set_daily_baselines(baselines)
+    let (_, _) = monitor.sample_now(std.sys.Clock.now())
+    std.sys.Clock.sleep(std.time.millis(100))
+    let (report, deltas) = monitor.sample_now(std.sys.Clock.now())
+    history.record_deltas(day, deltas)
+    let state: AppState = AppState.new(tree, report, monitor, history)
+    run_desktop_window(move state)
+}
+
+@inline(always)
+pub fn run_desktop_window(
+    move state: AppState,
+) -> u8 needs { ui.WindowHost, IoProbe, std.sys.Clock, std.sys.Fs } {
+    ui.run("Bleed", 1180.0, 760.0, move state, draw_app, step_app)
+}
+
+priv fn draw_top_bar(s: AppState, mut v: ui.View<AppMsg>, theme: ui.Theme) {
+    v.row(
+        "top_bar",
+        ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween },
+        |mut v| {
+            v.row(
+                "brand",
+                ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center },
+                |mut v| {
+                    v.text("title", "Bleed", v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_BOLD), color: .Some(theme.text) }))
+                    v.text("root_info", "${s.summary.root_path}  ${format_bytes(s.summary.total_bytes)}", v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(theme.muted) }))
+                },
+            )
+            v.row(
+                "actions",
+                ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center },
+                |mut v| {
+                    if s.report.alert_count > 0u64 {
+                        ui.kit.badge(mut v, "alert_badge", "${s.report.alert_count} above threshold", .Danger, .Dark)
+                    }
+                    let storage_bg: ui.Color = if s.tab is .Storage {
+                        theme.accent.with_alpha(0.30)
+                    } else {
+                        theme.surface
+                    }
+                    let writes_bg: ui.Color = if s.tab is .Writes {
+                        theme.accent.with_alpha(0.30)
+                    } else {
+                        theme.surface
+                    }
+                    v.button_styled(
+                        "tab_storage",
+                        "Storage",
+                        v.style(ui.Style { bg: .Some(storage_bg), radius: 6.0, pad: ui.Insets.xy(12.0, 6.0), color: .Some(theme.text) }),
+                        .SwitchTab(.Storage),
+                    )
+                    v.button_styled(
+                        "tab_writes",
+                        "SSD Writes",
+                        v.style(ui.Style { bg: .Some(writes_bg), radius: 6.0, pad: ui.Insets.xy(12.0, 6.0), color: .Some(theme.text) }),
+                        .SwitchTab(.Writes),
+                    )
+                },
+            )
+        },
+    )
+}
+
+priv fn draw_storage_tab(s: AppState, mut v: ui.View<AppMsg>, theme: ui.Theme) {
+    let muted_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(theme.muted) })
+    let current_bytes: u64 = match s.tree.node_view(s.current_root_id) {
+        .Some(node) => node.bytes,
+        .None => 0u64,
+    }
+    let trail: Vec<BreadcrumbItem> = breadcrumb_path(s.tree, s.current_root_id)
+    v.col(
+        "storage_tab",
+        ui.Box { w: .Fill, h: .Fill, gap: 8.0 },
+        |mut v| {
+            v.row(
+                "crumbs",
+                ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center },
+                |mut v| {
+                    if s.current_root_id != s.tree.root_id {
+                        v.button("up", "Up", .NavigateUp)
+                    } else {
+                        v.text("up_idle", "Up", muted_st)
+                    }
+                    v.row(
+                        "crumb_list",
+                        ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center },
+                        |mut v| {
+                            for i in 0..trail.len() {
+                                let crumb = trail[i]
+                                v.col_ix(i, ui.Box { w: .Hug, h: .Hug }, |mut v| {
+                                    v.button("crumb", crumb.name, .DrillNode(crumb.node_id))
+                                })
+                            }
+                        },
+                    )
+                    v.text("current_size", format_bytes(current_bytes), v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(theme.text) }))
+                    v.text("nav_hint", "Click a folder to open it. Press Backspace to go up.", muted_st)
+                },
+            )
+            v.row(
+                "storage_body",
+                ui.Box { w: .Fill, h: .Fill, gap: 12.0 },
+                |mut v| {
+                    v.col(
+                        "treemap_pane",
+                        ui.Box { w: .Fill, h: .Fill, gap: 8.0 },
+                        |mut v| {
+                            v.col(
+                                "treemap_canvas",
+                                ui.Box {
+                                    w: .Fill,
+                                    h: .Fill,
+                                    style: v.style(ui.Style {
+                                        bg: .Some(theme.surface),
+                                        radius: 8.0,
+                                        border_w: 1.0,
+                                        border: .Some(theme.border),
+                                        clip_children: true,
+                                    }),
+                                },
+                                |mut v| {
+                                    let tris: Vec<ui.engine.TriInst> = build_treemap_tris(s.cells.view_of(), s.hovered_node, 1.0)
+                                    v.tris(tris.view_of())
+                                },
+                            )
+                            v.on_input(|move e| {
+                                let x = e.x
+                                let y = e.y
+                                let w = e.rect.w
+                                let h = e.rect.h
+                                match e.kind {
+                                    ui.InputKind.Move => .Send(.HoverTreemap { x: x, y: y, w: w, h: h }),
+                                    ui.InputKind.Leave => .Send(.LeaveTreemap),
+                                    ui.InputKind.Down { button: .Left, .. } => .Send(.ClickTreemap { x: x, y: y, w: w, h: h }),
+                                    ui.InputKind.Up { button: .Left } => .Take,
+                                    _ => .Pass,
+                                }
+                            })
+                            draw_readout(s, mut v, theme, current_bytes)
+                        },
+                    )
+                    draw_sidebar(s, mut v, theme)
+                },
+            )
+        },
+    )
+}
+
+priv fn draw_readout(s: AppState, mut v: ui.View<AppMsg>, theme: ui.Theme, current_bytes: u64) {
+    let target_id: u64 = match s.hovered_node {
+        .Some(id) => id,
+        .None => match s.selected_node {
+            .Some(id) => id,
+            .None => s.current_root_id,
+        },
+    }
+    v.row(
+        "readout",
+        ui.Box {
+            w: .Fill,
+            h: .Hug,
+            gap: 12.0,
+            align: .Center,
+            style: v.style(ui.Style { bg: .Some(theme.surface), radius: 6.0, pad: ui.Insets.xy(10.0, 6.0) }),
+        },
+        |mut v| {
+            match s.tree.node_view(target_id) {
+                .Some(node) => {
+                    v.text("readout_path", node.path, v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MONO), color: .Some(theme.text) }))
+                    v.text("readout_bytes", format_bytes(node.bytes), v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(theme.text) }))
+                    v.text("readout_category", node.category.label(), v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(theme.muted) }))
+                    v.text("readout_share", "${format_percent(node.bytes, current_bytes)} of current folder", v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(theme.muted) }))
+                },
+                .None => {
+                    v.text("readout_empty", "Select a folder or file to inspect it.", v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(theme.muted) }))
+                },
+            }
+        },
+    )
+}
+
+priv fn draw_sidebar(s: AppState, mut v: ui.View<AppMsg>, theme: ui.Theme) {
+    let heading_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(theme.text) })
+    let body_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(theme.text) })
+    let muted_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(theme.muted) })
+    let mono_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MONO), color: .Some(theme.muted) })
+    let total_bytes: u64 = s.summary.total_bytes
+    let items: Vec<TopItem> = s.tree.top_children(s.current_root_id, SIDEBAR_TOP_ITEMS)
+    v.scroll(
+        "sidebar",
+        ui.Box {
+            w: .Fixed { pt: 300.0 },
+            h: .Fill,
+            gap: 6.0,
+            style: v.style(ui.Style {
+                bg: .Some(theme.surface),
+                radius: 8.0,
+                pad: ui.Insets.all(10.0),
+                border_w: 1.0,
+                border: .Some(theme.border),
+            }),
+        },
+        |mut v| {
+            v.text("categories_title", "Categories", heading_st)
+            v.col("categories_list", ui.Box { gap: 4.0 }, |mut v| {
+                for i in 0..s.summary.categories.len() {
+                    let cat = s.summary.categories[i]
+                    v.row_ix(
+                        i,
+                        ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center },
+                        |mut v| {
+                            v.rect(
+                                "swatch",
+                                ui.Box {
+                                    w: .Fixed { pt: 10.0 },
+                                    h: .Fixed { pt: 10.0 },
+                                    style: v.style(ui.Style { bg: .Some(category_color(cat.category)), radius: 2.0 }),
+                                },
+                            )
+                            v.text("cat_label", cat.label, body_st)
+                            v.text("cat_bytes", format_bytes(cat.bytes), mono_st)
+                            v.text("cat_pct", format_percent(cat.bytes, total_bytes), muted_st)
+                        },
+                    )
+                }
+            })
+            v.text("largest_title", "Largest in folder", heading_st)
+            if items.len() == 0u64 {
+                v.text("largest_empty", "No items in this folder.", muted_st)
+            }
+            v.col("largest_list", ui.Box { gap: 4.0 }, |mut v| {
+                for j in 0..items.len() {
+                    let item = items[j]
+                    let kind: str = if item.is_dir { "Folder" } else { "File" }
+                    v.row_ix(
+                        j,
+                        ui.Box {
+                            w: .Fill,
+                            h: .Hug,
+                            gap: 6.0,
+                            align: .Center,
+                            style: v.style(ui.Style {
+                                bg: .Some(theme.bg),
+                                hover_bg: .Some(theme.border),
+                                pressed_bg: .Some(theme.border),
+                                radius: 4.0,
+                                pad: ui.Insets.xy(6.0, 4.0),
+                            }),
+                        },
+                        |mut v| {
+                            v.text("item_name", "${kind} ${item.name}", body_st)
+                            v.text("item_bytes", format_bytes(item.bytes), mono_st)
+                            v.text("item_cat", item.category.label(), muted_st)
+                        },
+                    )
+                    v.on_click(.DrillNode(item.node_id))
+                }
+            })
+        },
+    )
+}
+
+priv fn draw_writes_tab(s: AppState, mut v: ui.View<AppMsg>, theme: ui.Theme) {
+    let heading_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(theme.text) })
+    let body_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(theme.text) })
+    let muted_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(theme.muted) })
+    let mono_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MONO), color: .Some(theme.muted) })
+    v.col(
+        "writes_tab",
+        ui.Box { w: .Fill, h: .Fill, gap: 8.0 },
+        |mut v| {
+            v.row(
+                "summary_strip",
+                ui.Box { w: .Fill, h: .Hug, gap: 16.0, align: .Center },
+                |mut v| {
+                    v.text("rate", "Rate ${format_mb_per_min(s.report.total_mb_per_min)}", heading_st)
+                    v.text("session", "Session ${format_bytes(s.report.total_session_written_bytes)}", body_st)
+                    v.text("alerts", "${s.report.alert_count} above threshold", body_st)
+                },
+            )
+            v.row(
+                "writes_controls",
+                ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center },
+                |mut v| {
+                    v.button("alert_down", "-1 GB", .AdjustAlertGb(-1i64))
+                    v.text("alert_threshold", "Alert at ${format_alert_gb(s.monitor.alert_gb_per_day())} GB/day", body_st)
+                    v.button("alert_up", "+1 GB", .AdjustAlertGb(1i64))
+                    v.button("refresh", "Refresh", .RefreshWrites)
+                    if s.live_polling {
+                        v.text("live_status", "Live every 2s", muted_st)
+                    } else {
+                        v.button("live", "Start live", .StartLive)
+                    }
+                    v.button("save_history", "Save history", .FlushHistory)
+                    if !s.status.is_empty() {
+                        v.text("status", s.status, muted_st)
+                    }
+                },
+            )
+            v.text("groups_title", "Processes ranked by write rate. Click a row to expand.", heading_st)
+            v.scroll(
+                "groups",
+                ui.Box { w: .Fill, h: .Fill, gap: 4.0 },
+                |mut v| {
+                    let count = s.report.groups.len()
+                    let shown = if count > MAX_VISIBLE_GROUPS { MAX_VISIBLE_GROUPS } else { count }
+                    if shown == 0u64 {
+                        v.text("groups_empty", "No processes sampled yet. Press Refresh to sample disk writes.", muted_st)
+                    }
+                    for i in 0..shown {
+                        let g = s.report.groups[i]
+                        v.col_ix(
+                            i,
+                            ui.Box { w: .Fill, h: .Hug, gap: 2.0 },
+                            |mut v| {
+                                v.row(
+                                    "group_row",
+                                    ui.Box {
+                                        w: .Fill,
+                                        h: .Hug,
+                                        gap: 12.0,
+                                        align: .Center,
+                                        style: v.style(ui.Style {
+                                            bg: .Some(theme.surface),
+                                            hover_bg: .Some(theme.border),
+                                            pressed_bg: .Some(theme.border),
+                                            radius: 6.0,
+                                            pad: ui.Insets.xy(10.0, 6.0),
+                                        }),
+                                    },
+                                    |mut v| {
+                                        v.text("group_label", g.display_label, body_st)
+                                        v.text("group_rate", format_mb_per_min(g.mb_per_min), mono_st)
+                                        v.text("group_session", "Session ${format_bytes(g.session_written_bytes)}", muted_st)
+                                        v.text("group_daily", "Today ${format_bytes(g.daily_written_bytes)}", muted_st)
+                                        v.text("group_total", "Total ${format_bytes(g.total_written_bytes)}", muted_st)
+                                        if g.exceeds_alert {
+                                            ui.kit.badge(mut v, "warn", "High writes", .Danger, .Dark)
+                                        }
+                                    },
+                                )
+                                if s.expanded_groups.contains(g.group_name) {
+                                    let proc_count = g.procs.len()
+                                    let proc_shown = if proc_count > MAX_VISIBLE_PROCS { MAX_VISIBLE_PROCS } else { proc_count }
+                                    for j in 0..proc_shown {
+                                        let p = g.procs[j]
+                                        v.row_ix(
+                                            j,
+                                            ui.Box {
+                                                w: .Fill,
+                                                h: .Hug,
+                                                gap: 12.0,
+                                                align: .Center,
+                                                pad: ui.Insets.xy(28.0, 3.0),
+                                            },
+                                            |mut v| {
+                                                v.text("proc_name", "PID ${p.pid}  ${p.name}", mono_st)
+                                                v.text("proc_rate", format_mb_per_min((p.bytes_per_sec.to_f64() * 60.0) / BYTES_PER_MB_F64), mono_st)
+                                                v.text("proc_total", "Total ${format_bytes(p.total_written_bytes)}", muted_st)
+                                            },
+                                        )
+                                    }
+                                }
+                            },
+                        )
+                        v.on_click(.ToggleGroupExpand(g.group_name.clone()))
+                    }
+                },
+            )
+        },
+    )
+}
+
+priv fn refresh_cells(mut s: AppState) {
+    s.cells = layout_treemap(
+        s.tree,
+        s.current_root_id,
+        TreemapRect { x: 0.0, y: 0.0, w: s.treemap_w, h: s.treemap_h },
+        TREEMAP_MAX_CELLS,
+    )
+}
+
+priv fn ensure_treemap_size(mut s: AppState, w: f32, h: f32) {
+    if w > 10.0 && h > 10.0 && (w != s.treemap_w || h != s.treemap_h) {
+        s.treemap_w = w
+        s.treemap_h = h
+        refresh_cells(mut s)
+    }
+}
+
+priv fn drill_node(mut s: AppState, id: u64) {
+    match s.tree.node_view(id) {
+        .Some(node) => {
+            if node.is_dir {
+                s.current_root_id = id
+                s.selected_node = .None
+                s.hovered_node = .None
+                refresh_cells(mut s)
+            } else {
+                s.selected_node = .Some(id)
+            }
+        },
+        .None => (),
+    }
+}
+
+priv fn navigate_up(mut s: AppState) {
+    if s.current_root_id == s.tree.root_id {
+        return
+    }
+    let parent: u64 = match s.tree.node_view(s.current_root_id) {
+        .Some(node) => node.parent,
+        .None => NO_NODE_ID,
+    }
+    if parent == NO_NODE_ID {
+        return
+    }
+    s.current_root_id = parent
+    s.selected_node = .None
+    s.hovered_node = .None
+    refresh_cells(mut s)
+}
+
+priv fn sample_writes(mut s: AppState) needs { IoProbe, std.sys.Clock, std.sys.Fs } {
+    let now_ns: u64 = std.sys.Clock.now()
+    let (report, deltas) = s.monitor.sample_now(now_ns)
+    s.report = move report
+    let day: str = day_key_from_timestamp(std.sys.Clock.wall())
+    s.history.record_deltas(day, deltas)
+    s.status = "Writes updated"
+    let flushed: Result<bool, bsqlite.Error> = try {
+        .Ok(s.history.maybe_flush(now_ns)?)
+    } catch {
+        e => .Err(e),
+    }
+    match flushed {
+        .Ok(true) => s.status = "Saved write history",
+        .Ok(false) => (),
+        .Err(_e) => s.status = "Could not save history",
+    }
+}
+
+priv fn flush_history(mut s: AppState) needs { std.sys.Clock, std.sys.Fs } {
+    let now_ns: u64 = std.sys.Clock.now()
+    let outcome: Result<u64, str> = try {
+        .Ok(s.history.flush_now(now_ns)?)
+    } catch {
+        _e => .Err("Could not save history"),
+    }
+    match outcome {
+        .Ok(saved) => {
+            s.status = if saved > 0u64 { "Saved write history" } else { "Nothing to save" }
+        },
+        .Err(message) => s.status = message,
+    }
+}
+
+priv fn format_alert_gb(gb: f64) -> str {
+    let safe: f64 = if std.f64.is_finite(gb) && gb > 0.0 { gb } else { DEFAULT_ALERT_GB_PER_DAY }
+    let tenths: u64 = (safe * 10.0 + 0.5).to_u64()
+    let whole: u64 = tenths / 10u64
+    let frac: u64 = tenths % 10u64
+    if frac == 0u64 {
+        "${whole}"
+    } else {
+        "${whole}.${frac}"
+    }
+}
