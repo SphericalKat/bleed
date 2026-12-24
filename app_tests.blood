@@ -1,0 +1,302 @@
+namespace bleed
+
+priv const APP_TEST_MIB: u64 = 1_048_576u64
+
+priv layer AppFixedIoProbe(batch: Vec<ProcIoSample>): IoProbe {
+    fn sample_processes() -> Vec<ProcIoSample> {
+        batch.clone()
+    }
+}
+
+priv fn app_sample(pid: i32, name: str, written: u64) -> ProcIoSample {
+    ProcIoSample {
+        pid: pid,
+        name: name.clone(),
+        bytes_read: 1024u64,
+        bytes_written: written,
+    }
+}
+
+priv fn app_small_batch() -> Vec<ProcIoSample> {
+    let batch: Vec<ProcIoSample> = [
+        app_sample(101i32, "Helium Helper (Renderer)", 1_000_000u64),
+        app_sample(102i32, "Helium Helper (GPU)", 500_000u64),
+        app_sample(200i32, "clean_daemon", 100_000u64),
+    ]
+    batch
+}
+
+priv fn app_test_tree() -> DirTree {
+    let nodes: Vec<DirNode> = Vec.with_capacity(5u64)
+    nodes.push(DirNode {
+        id: 0u64,
+        parent: NO_NODE_ID,
+        name: "root",
+        path: "/root",
+        bytes: 600u64,
+        file_count: 2u64,
+        is_dir: true,
+        category: .Other,
+        first_child: 1u64,
+        child_count: 2u64,
+    })
+    nodes.push(DirNode {
+        id: 1u64,
+        parent: 0u64,
+        name: "alpha",
+        path: "/root/alpha",
+        bytes: 400u64,
+        file_count: 1u64,
+        is_dir: true,
+        category: .AppSupport,
+        first_child: 3u64,
+        child_count: 1u64,
+    })
+    nodes.push(DirNode {
+        id: 2u64,
+        parent: 0u64,
+        name: "beta",
+        path: "/root/beta",
+        bytes: 200u64,
+        file_count: 1u64,
+        is_dir: true,
+        category: .Caches,
+        first_child: 4u64,
+        child_count: 1u64,
+    })
+    nodes.push(DirNode {
+        id: 3u64,
+        parent: 1u64,
+        name: "big.bin",
+        path: "/root/alpha/big.bin",
+        bytes: 400u64,
+        file_count: 1u64,
+        is_dir: false,
+        category: .AppSupport,
+        first_child: 0u64,
+        child_count: 0u64,
+    })
+    nodes.push(DirNode {
+        id: 4u64,
+        parent: 2u64,
+        name: "small.bin",
+        path: "/root/beta/small.bin",
+        bytes: 200u64,
+        file_count: 1u64,
+        is_dir: false,
+        category: .Caches,
+        first_child: 0u64,
+        child_count: 0u64,
+    })
+    DirTree { nodes: nodes, root_id: 0u64, skipped_errors: 0u64 }
+}
+
+test "storage tab draws treemap triangles, drills into a directory on click, selects a file, and returns on Backspace" {
+    provide { std.sys.Host, AppFixedIoProbe(app_small_batch()) } {
+        let monitor = WriteMonitor.new(5.0)
+        let (r0, _) = monitor.sample_now(std.sys.Clock.now())
+        let history = HistoryStore.new("/tmp/bleed-app-storage-test.db", DEFAULT_FLUSH_INTERVAL_NS)
+        let s = AppState.new(app_test_tree(), r0, monitor, history)
+        assert s.current_root_id == 0u64
+        assert s.cells.len() == 2u64
+        assert s.cells[0u64].node_id == 1u64
+        assert s.cells[1u64].node_id == 2u64
+
+        let w = ui.Scene.open<AppMsg>(160u64, 1180.0, 760.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let k0 = w.step_with(s, mut sh, text, draw_app)
+        assert k0 is ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Open }
+        assert w.slab.shown.tris.len() > 0u64
+
+        let canvas_id = ui.key("app").child("storage_tab").child("storage_body").child("treemap_pane").child("treemap_canvas")
+        let canvas_row: u64 = w.slab.shown.find(canvas_id) ?? 0u64
+        assert w.slab.shown.find(canvas_id) is .Some(_)
+        let rect = w.slab.shown.presented[canvas_row]
+        assert rect.w > 10.0 && rect.h > 10.0
+
+        let cells: Vec<TreemapCell> = layout_treemap(
+            s.tree,
+            s.tree.root_id,
+            TreemapRect { x: 0.0, y: 0.0, w: rect.w, h: rect.h },
+            512u64,
+        )
+        assert cells.len() == 2u64
+        assert cells[0u64].node_id == 1u64
+        let alpha_cell = cells[0u64]
+        let cx: f32 = rect.x + alpha_cell.rect.x + alpha_cell.rect.w * 0.5
+        let cy: f32 = rect.y + alpha_cell.rect.y + alpha_cell.rect.h * 0.5
+
+        w.input_with(mut s, ui.Input.Move { x: cx, y: cy }, draw_app, step_app)
+        assert s.hovered_node == .Some(1u64)
+        assert s.treemap_w == rect.w && s.treemap_h == rect.h
+
+        w.input_with(mut s, ui.Input.Down { x: cx, y: cy }, draw_app, step_app)
+        w.input_with(mut s, ui.Input.Up { x: cx, y: cy }, draw_app, step_app)
+        assert s.current_root_id == 1u64
+        assert s.cells.len() == 1u64
+        assert s.cells[0u64].node_id == 3u64
+
+        let file_cell = s.cells[0u64]
+        let fx: f32 = rect.x + file_cell.rect.x + file_cell.rect.w * 0.5
+        let fy: f32 = rect.y + file_cell.rect.y + file_cell.rect.h * 0.5
+        w.input_with(mut s, ui.Input.Down { x: fx, y: fy }, draw_app, step_app)
+        w.input_with(mut s, ui.Input.Up { x: fx, y: fy }, draw_app, step_app)
+        assert s.selected_node == .Some(3u64)
+        assert s.current_root_id == 1u64
+
+        w.input_with(mut s, ui.Input.Key { key: .Backspace }, draw_app, step_app)
+        assert s.current_root_id == 0u64
+        assert s.selected_node == .None
+        assert s.cells.len() == 2u64
+
+        let _ = w.step_with(s, mut sh, text, draw_app)
+        assert w.slab.shown.tris.len() > 0u64
+    }
+}
+
+test "writes tab switches by button, flags heavy writers, clears alerts at a higher threshold, and expands groups" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bleed-app-writes-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path = tmp.join("history.db")?
+        let history = HistoryStore.new(db_path, DEFAULT_FLUSH_INTERVAL_NS)
+        let monitor = WriteMonitor.new(5.0)
+        let batch0: Vec<ProcIoSample> = app_small_batch()
+        let batch1: Vec<ProcIoSample> = [
+            app_sample(101i32, "Helium Helper (Renderer)", 1_000_000u64 + 300u64 * APP_TEST_MIB),
+            app_sample(102i32, "Helium Helper (GPU)", 500_000u64 + 300u64 * APP_TEST_MIB),
+            app_sample(200i32, "clean_daemon", 100_000u64 + 1u64 * APP_TEST_MIB),
+        ]
+        let (r0, _) = provide { AppFixedIoProbe(batch0) } {
+            monitor.sample_now(std.sys.Clock.now())
+        }
+        let s = AppState.new(app_test_tree(), r0, monitor, history)
+        let w = ui.Scene.open<AppMsg>(160u64, 1180.0, 760.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(s, mut sh, text, draw_app)
+
+        let tab_id = ui.key("app").child("top_bar").child("actions").child("tab_writes")
+        provide { AppFixedIoProbe(batch0) } {
+            w.input_with(mut s, ui.Input.Activate { id: tab_id }, draw_app, step_app)
+        }
+        assert s.tab is .Writes
+        let _ = w.step_with(s, mut sh, text, draw_app)
+
+        provide { AppFixedIoProbe(batch1) } {
+            step_app(mut s, .RefreshWrites, ui.Cmds.new<AppMsg>())
+        }
+        assert s.report.alert_count >= 1u64
+        assert s.report.groups.len() == 2u64
+        assert s.report.groups[0u64].group_name == "Helium Helper"
+        assert s.report.groups[0u64].proc_count == 2u64
+        assert s.report.groups[0u64].exceeds_alert
+
+        provide { AppFixedIoProbe(batch1) } {
+            step_app(mut s, .AdjustAlertGb(50i64), ui.Cmds.new<AppMsg>())
+            assert s.monitor.alert_gb_per_day() == 55.0
+            step_app(mut s, .RefreshWrites, ui.Cmds.new<AppMsg>())
+        }
+        assert s.report.alert_count == 0u64
+        assert !s.report.groups[0u64].exceeds_alert
+
+        provide { AppFixedIoProbe(batch1) } {
+            step_app(mut s, .ToggleGroupExpand("Helium Helper"), ui.Cmds.new<AppMsg>())
+        }
+        assert s.expanded_groups.contains("Helium Helper")
+        let _ = w.step_with(s, mut sh, text, draw_app)
+        assert w.slab.shown.tris.len() == 0u64
+    }
+}
+
+test "parse_cli covers GUI, scan, writes, help, version, and rejects unknown flags" {
+    let no_args: [str] = []
+    match parse_cli(no_args) {
+        .Ok(cmd) => match cmd {
+            .Gui { dir } => assert dir == ".",
+            _ => assert false,
+        },
+        .Err(_) => assert false,
+    }
+    match parse_cli(["/tmp"]) {
+        .Ok(cmd) => match cmd {
+            .Gui { dir } => assert dir == "/tmp",
+            _ => assert false,
+        },
+        .Err(_) => assert false,
+    }
+    match parse_cli(["--help"]) {
+        .Ok(cmd) => assert cmd == .Help,
+        .Err(_) => assert false,
+    }
+    match parse_cli(["-h"]) {
+        .Ok(cmd) => assert cmd == .Help,
+        .Err(_) => assert false,
+    }
+    match parse_cli(["--version"]) {
+        .Ok(cmd) => assert cmd == .Version,
+        .Err(_) => assert false,
+    }
+    match parse_cli(["-V"]) {
+        .Ok(cmd) => assert cmd == .Version,
+        .Err(_) => assert false,
+    }
+    match parse_cli(["scan", "/var", "--top", "5", "--json"]) {
+        .Ok(cmd) => match cmd {
+            .Scan { dir, top, json, max_depth } => {
+                assert dir == "/var"
+                assert top == 5u64
+                assert json
+                assert max_depth == 0u64
+            },
+            _ => assert false,
+        },
+        .Err(_) => assert false,
+    }
+    match parse_cli(["scan", "--max-depth", "3"]) {
+        .Ok(cmd) => match cmd {
+            .Scan { dir, top, json, max_depth } => {
+                assert dir == "."
+                assert top == 10u64
+                assert !json
+                assert max_depth == 3u64
+            },
+            _ => assert false,
+        },
+        .Err(_) => assert false,
+    }
+    match parse_cli(["writes", "--once", "--alert-gb", "2.5", "--json"]) {
+        .Ok(cmd) => match cmd {
+            .Writes { once, interval_sec, interval_explicit, alert_gb, json } => {
+                assert once
+                assert interval_sec == 2u64
+                assert !interval_explicit
+                assert alert_gb == 2.5
+                assert json
+            },
+            _ => assert false,
+        },
+        .Err(_) => assert false,
+    }
+    match parse_cli(["writes", "--interval", "7", "--once"]) {
+        .Ok(cmd) => match cmd {
+            .Writes { once, interval_sec, interval_explicit, alert_gb, json } => {
+                assert once
+                assert interval_sec == 7u64
+                assert interval_explicit
+                assert alert_gb == 5.0
+                assert !json
+            },
+            _ => assert false,
+        },
+        .Err(_) => assert false,
+    }
+    assert parse_cli(["--bogus"]).is_err()
+    assert parse_cli(["scan", "--bogus"]).is_err()
+    assert parse_cli(["scan", "--top", "abc"]).is_err()
+    assert parse_cli(["writes", "--interval", "0"]).is_err()
+    assert parse_cli(["writes", "--alert-gb", "0"]).is_err()
+}
