@@ -19,7 +19,7 @@ MASTER = 1024
 CENTER = MASTER / 2.0
 BODY_HALF = 412.0
 BODY_EXP = 5.0
-BODY_TOP = (0x11, 0x11, 0x11)
+BODY_TOP = (0x24, 0x24, 0x24)
 BODY_BOTTOM = (0x16, 0x16, 0x16)
 
 TILE_RADIUS = 18.0
@@ -29,14 +29,16 @@ SHADOW_STRENGTH = 0.55
 
 # (x0, y0, x1, y1, rgb). A hand-tuned squarified layout: one hero tile,
 # two medium blocks, and smaller tiles that read as a storage treemap.
+# Colors are the OpenCode v2 dark category scales: purple-1000, blue-1000,
+# orange-1100, red-1000, green-1000, and grey-800.
 TILES = [
-    (188.0, 188.0, 568.0, 500.0, (0x5A, 0x4F, 0x7C)),
-    (586.0, 188.0, 836.0, 342.0, (0x3F, 0x58, 0x76)),
-    (586.0, 360.0, 836.0, 500.0, (0x7A, 0x63, 0x36)),
-    (188.0, 518.0, 438.0, 836.0, (0x3F, 0x58, 0x76)),
-    (456.0, 518.0, 670.0, 708.0, (0x3D, 0x6B, 0x5A)),
-    (456.0, 726.0, 670.0, 836.0, (0x5A, 0x4F, 0x7C)),
-    (688.0, 518.0, 836.0, 836.0, (0x3D, 0x6B, 0x5A)),
+    (188.0, 188.0, 568.0, 500.0, (0x36, 0x1F, 0x83)),
+    (586.0, 188.0, 836.0, 342.0, (0x26, 0x3F, 0xA9)),
+    (586.0, 360.0, 836.0, 500.0, (0x72, 0x3D, 0x22)),
+    (188.0, 518.0, 438.0, 836.0, (0x7A, 0x1F, 0x23)),
+    (456.0, 518.0, 670.0, 708.0, (0x19, 0x61, 0x30)),
+    (456.0, 726.0, 670.0, 836.0, (0x3A, 0x3A, 0x3A)),
+    (688.0, 518.0, 836.0, 836.0, (0x19, 0x61, 0x30)),
 ]
 
 ICONSET_NAMES = {

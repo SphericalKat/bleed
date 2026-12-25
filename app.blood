@@ -1,8 +1,8 @@
 namespace bleed
 
 priv const TREEMAP_MAX_CELLS: u64 = 512u64
-priv const TREEMAP_DEFAULT_W: f32 = 836.0
-priv const TREEMAP_DEFAULT_H: f32 = 616.0
+priv const TREEMAP_DEFAULT_W: f32 = 820.0
+priv const TREEMAP_DEFAULT_H: f32 = 600.0
 priv const SIDEBAR_TOP_ITEMS: u64 = 12u64
 priv const MAX_VISIBLE_GROUPS: u64 = 60u64
 priv const MAX_VISIBLE_PROCS: u64 = 32u64
@@ -16,17 +16,23 @@ priv const COL_TODAY: f32 = 88.0
 priv const COL_TOTAL: f32 = 96.0
 priv const COL_STATUS: f32 = 96.0
 
+/// OpenCode v2 dark tokens (`@opencode/ui` `colors.css` + `theme.css`), shared with Rune's
+/// `rune-theme-opencode` kit and `anomaly-rune-ui` workspace chrome.
 priv struct Tok {
-    surface: ui.Color
-    subtle: ui.Color
-    well: ui.Color
-    tag: ui.Color
-    gutter: ui.Color
-    control: ui.Color
-    control_hover: ui.Color
-    control_rim: ui.Color
+    bg_deep: ui.Color
+    bg_base: ui.Color
+    layer_01: ui.Color
+    layer_02: ui.Color
+    bg_contrast: ui.Color
+    bg_contrast_hover: ui.Color
+    bg_contrast_pressed: ui.Color
+    bg_button_neutral: ui.Color
+    bg_button_neutral_hover: ui.Color
+    contrast_ink: ui.Color
+    contrast_rim: ui.Color
     rule: ui.Color
-    edge: ui.Color
+    border_base: ui.Color
+    border_strong: ui.Color
     hover: ui.Color
     pressed: ui.Color
     selected: ui.Color
@@ -36,37 +42,50 @@ priv struct Tok {
     danger_fg: ui.Color
     danger_bg: ui.Color
     success_fg: ui.Color
+    warning_fg: ui.Color
+    info_fg: ui.Color
+    gutter: ui.Color
 }
 
 priv fn tok() -> Tok {
+    let black: ui.Color = ui.Color.from_rgb(0x000000u32, 1.0)
+    let contrast: ui.Color = ui.Color.from_rgb(0x5c5c5cu32, 1.0)
     Tok {
-        surface: ui.Color.from_rgb(0x161616u32, 1.0)
-        subtle: ui.Color.from_rgb(0x1b1b1bu32, 1.0)
-        well: ui.Color.from_rgb(0x202020u32, 1.0)
-        tag: ui.Color.from_rgb(0x262626u32, 1.0)
-        gutter: ui.Color.from_rgb(0x111111u32, 1.0)
-        control: ui.Color.from_rgb(0xffffffu32, 0.059)
-        control_hover: ui.Color.from_rgb(0xffffffu32, 0.12)
-        control_rim: ui.Color.from_rgb(0xffffffu32, 0.20)
-        rule: ui.Color.from_rgb(0xffffffu32, 0.07)
-        edge: ui.Color.from_rgb(0xffffffu32, 0.078)
-        hover: ui.Color.from_rgb(0xffffffu32, 0.059)
+        bg_deep: ui.Color.from_rgb(0x161616u32, 1.0)
+        bg_base: ui.Color.from_rgb(0x242424u32, 1.0)
+        layer_01: ui.Color.from_rgb(0x2e2e2eu32, 1.0)
+        layer_02: ui.Color.from_rgb(0x3a3a3au32, 1.0)
+        bg_contrast: contrast
+        bg_contrast_hover: ui.Color.over_srgb(contrast, black, 0.24)
+        bg_contrast_pressed: ui.Color.over_srgb(contrast, black, 0.40)
+        bg_button_neutral: ui.Color.from_rgb(0xffffffu32, 0.06)
+        bg_button_neutral_hover: ui.Color.from_rgb(0xffffffu32, 0.12)
+        contrast_ink: ui.Color.from_rgb(0xfafafau32, 1.0)
+        contrast_rim: ui.Color.from_rgb(0xffffffu32, 0.40)
+        rule: ui.Color.from_rgb(0xffffffu32, 0.08)
+        border_base: ui.Color.from_rgb(0xffffffu32, 0.10)
+        border_strong: ui.Color.from_rgb(0xffffffu32, 0.20)
+        hover: ui.Color.from_rgb(0xffffffu32, 0.06)
         pressed: ui.Color.from_rgb(0xffffffu32, 0.10)
-        selected: ui.Color.from_rgb(0x5c5c5cu32, 0.22)
-        ink: ui.Color.from_rgb(0xfafafau32, 1.0)
-        muted: ui.Color.from_rgb(0xb4b4b0u32, 1.0)
-        faint: ui.Color.from_rgb(0x8e8e8au32, 1.0)
+        selected: ui.Color.from_rgb(0x3a3a3au32, 1.0)
+        ink: ui.Color.from_rgb(0xf2f2f2u32, 1.0)
+        muted: ui.Color.from_rgb(0xaeaeaeu32, 1.0)
+        faint: ui.Color.from_rgb(0x808080u32, 1.0)
         danger_fg: ui.Color.from_rgb(0xf17471u32, 1.0)
-        danger_bg: ui.Color.from_rgb(0x2c1716u32, 1.0)
-        success_fg: ui.Color.from_rgb(0x57c27au32, 1.0)
+        danger_bg: ui.Color.from_rgb(0x461516u32, 1.0)
+        success_fg: ui.Color.from_rgb(0x6bd586u32, 1.0)
+        warning_fg: ui.Color.from_rgb(0xf2cf76u32, 1.0)
+        info_fg: ui.Color.from_rgb(0x7698fdu32, 1.0)
+        gutter: ui.Color.from_rgb(0x161616u32, 1.0)
     }
 }
 
-/// Fits the treemap canvas to the viewport: 344 pt of horizontal chrome and 144 pt of vertical
-/// chrome surround the canvas at any window size.
+/// Fits the treemap canvas to the viewport: 360 pt of horizontal chrome and 160 pt of vertical
+/// chrome surround the canvas at any window size. The treemap panel adds 8 pt of padding on
+/// each side, which keeps the canvas flush inside its rounded well.
 priv fn canvas_size(vw: f32, vh: f32) -> (f32, f32) {
-    let cw: f32 = std.f32.max(120.0, std.f32.floor(vw - 344.0))
-    let ch: f32 = std.f32.max(120.0, std.f32.floor(vh - 144.0))
+    let cw: f32 = std.f32.max(120.0, vw - 360.0)
+    let ch: f32 = std.f32.max(120.0, vh - 160.0)
     (cw, ch)
 }
 
@@ -153,7 +172,7 @@ pub fn AppState.new(
 
 pub fn draw_app(s: AppState, mut v: ui.View<AppMsg>) {
     let t: Tok = tok()
-    let app_st = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.zero() })
+    let app_st = v.style(ui.Style { bg: .Some(t.bg_deep), pad: ui.Insets.zero() })
     v.col(
         "app",
         ui.Box {
@@ -297,22 +316,26 @@ priv fn draw_top_bar(s: AppState, mut v: ui.View<AppMsg>, t: Tok) {
         text_trim: ui.TextTrim.Cap
         color: .Some(t.ink)
         bg: .Some(t.selected)
-        hover_bg: .Some(t.hover)
-        pressed_bg: .Some(t.pressed)
+        hover_bg: .Some(t.selected)
+        pressed_bg: .Some(t.selected)
         radius: 6.0
+        squircle: true
         pad: ui.Insets.xy(10.0, 0.0)
     })
     let tab_idle_st = v.style(ui.Style {
         font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center)
         text_trim: ui.TextTrim.Cap
         color: .Some(t.muted)
+        hover_color: .Some(t.ink)
+        pressed_color: .Some(t.ink)
         bg: .Some(ui.Color.clear())
         hover_bg: .Some(t.hover)
         pressed_bg: .Some(t.pressed)
         radius: 6.0
+        squircle: true
         pad: ui.Insets.xy(10.0, 0.0)
     })
-    let bar_st = v.style(ui.Style { bg: .Some(t.surface) })
+    let bar_st = v.style(ui.Style { bg: .Some(t.bg_deep) })
     v.row(
         "top_bar",
         ui.Box {
@@ -392,10 +415,17 @@ priv fn draw_storage_tab(s: AppState, mut v: ui.View<AppMsg>, t: Tok) {
     let up_st = v.style(ui.Style {
         font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center)
         text_trim: ui.TextTrim.Cap
-        color: .Some(t.muted)
-        hover_bg: .Some(t.hover)
+        color: .Some(t.ink)
+        bg: .Some(t.bg_button_neutral)
+        hover_bg: .Some(t.bg_button_neutral_hover)
         pressed_bg: .Some(t.pressed)
-        radius: 4.0
+        border_w: HAIRLINE
+        border: .Some(t.border_strong)
+        radius: 6.0
+        squircle: true
+        shadow_blur: 2.0
+        shadow_dy: 1.0
+        shadow_alpha: 0.30
     })
     let up_idle_st = ink_style(mut v, 13.0, ui.FACE_REGULAR, t.faint, .Center)
     let sep_st = ink_style(mut v, 13.0, ui.FACE_REGULAR, t.faint, .Center)
@@ -449,7 +479,8 @@ priv fn draw_storage_tab(s: AppState, mut v: ui.View<AppMsg>, t: Tok) {
                                     color: .Some(fg)
                                     hover_bg: .Some(t.hover)
                                     pressed_bg: .Some(t.pressed)
-                                    radius: 4.0
+                                    radius: 6.0
+                                    squircle: true
                                     pad: ui.Insets.xy(6.0, 0.0)
                                 })
                                 v.col_at("crumb", i, ui.Box { w: .Hug, h: .Hug }, |mut v| {
@@ -471,13 +502,27 @@ priv fn draw_storage_tab(s: AppState, mut v: ui.View<AppMsg>, t: Tok) {
                     pad: ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom: 16.0 }
                 },
                 |mut v| {
+                    let pane_st = v.style(ui.Style {
+                        bg: .Some(t.bg_base)
+                        radius: 10.0
+                        squircle: true
+                        border_w: HAIRLINE
+                        border: .Some(t.border_base)
+                        shadow_dy: 2.0
+                        shadow_blur: 4.0
+                        shadow_alpha: 0.30
+                        pad: ui.Insets.all(8.0)
+                    })
                     v.col(
                         "treemap_pane",
-                        ui.Box { w: .Fill, h: .Fill, gap: 8.0 },
+                        ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: pane_st },
                         |mut v| {
                             let canvas_st = v.style(ui.Style {
                                 bg: .Some(t.gutter)
                                 radius: 8.0
+                                squircle: true
+                                border_w: HAIRLINE
+                                border: .Some(t.rule)
                                 clip_children: true
                             })
                             v.stack(
@@ -534,8 +579,11 @@ priv fn draw_readout(s: AppState, mut v: ui.View<AppMsg>, t: Tok, current_bytes:
     let pct_st = ink_style(mut v, 12.0, ui.FACE_REGULAR, t.faint, .Right)
     let cat_st = ink_style(mut v, 12.0, ui.FACE_REGULAR, t.muted, .Left)
     let box_st = v.style(ui.Style {
-        bg: .Some(t.subtle)
-        radius: 6.0
+        bg: .Some(t.layer_01)
+        radius: 8.0
+        squircle: true
+        border_w: HAIRLINE
+        border: .Some(t.border_base)
         pad: ui.Insets.xy(12.0, 0.0)
         clip_children: true
     })
@@ -583,10 +631,14 @@ priv fn draw_sidebar(s: AppState, mut v: ui.View<AppMsg>, t: Tok) {
     let total_bytes: u64 = s.summary.total_bytes
     let items: Vec<TopItem> = s.tree.top_children(s.current_root_id, SIDEBAR_TOP_ITEMS)
     let sidebar_st = v.style(ui.Style {
-        bg: .Some(t.subtle)
-        radius: 8.0
+        bg: .Some(t.bg_base)
+        radius: 10.0
+        squircle: true
         border_w: HAIRLINE
-        border: .Some(t.edge)
+        border: .Some(t.border_base)
+        shadow_dy: 2.0
+        shadow_blur: 4.0
+        shadow_alpha: 0.30
         pad: ui.Insets.xy(0.0, 12.0)
     })
     v.scroll(
@@ -650,10 +702,12 @@ priv fn draw_sidebar(s: AppState, mut v: ui.View<AppMsg>, t: Tok) {
                         .None => false,
                     }
                     let bg: Option<ui.Color> = if selected { .Some(t.selected) } else { .None }
+                    let hover_bg: ui.Color = if selected { t.selected } else { t.hover }
+                    let pressed_bg: ui.Color = if selected { t.selected } else { t.pressed }
                     let row_st = v.style(ui.Style {
                         bg: bg
-                        hover_bg: .Some(t.hover)
-                        pressed_bg: .Some(t.pressed)
+                        hover_bg: .Some(hover_bg)
+                        pressed_bg: .Some(pressed_bg)
                         clip_children: true
                     })
                     let swatch_st = v.style(ui.Style { bg: .Some(category_color(item.category)), radius: 2.0 })
@@ -714,29 +768,44 @@ priv fn draw_writes_tab(s: AppState, mut v: ui.View<AppMsg>, t: Tok) {
         font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center)
         text_trim: ui.TextTrim.Cap
         color: .Some(t.ink)
-        bg: .Some(t.control)
-        hover_bg: .Some(t.control_hover)
+        bg: .Some(t.bg_button_neutral)
+        hover_bg: .Some(t.bg_button_neutral_hover)
         pressed_bg: .Some(t.pressed)
         border_w: HAIRLINE
-        border: .Some(t.control_rim)
+        border: .Some(t.border_strong)
         radius: 6.0
+        squircle: true
         pad: ui.Insets.xy(11.0, 0.0)
         shadow_blur: 2.0
         shadow_dy: 1.0
-        shadow_alpha: 0.4
+        shadow_alpha: 0.30
+    })
+    let btn_primary_st = v.style(ui.Style {
+        font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center)
+        text_trim: ui.TextTrim.Cap
+        color: .Some(t.contrast_ink)
+        bg: .Some(t.bg_contrast)
+        hover_bg: .Some(t.bg_contrast_hover)
+        pressed_bg: .Some(t.bg_contrast_pressed)
+        border_w: HAIRLINE
+        border: .Some(t.contrast_rim)
+        radius: 6.0
+        squircle: true
+        pad: ui.Insets.xy(11.0, 0.0)
+        shadow_blur: 2.0
+        shadow_dy: 1.0
+        shadow_alpha: 0.40
     })
     let chip_st = v.style(ui.Style {
         font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center)
         text_trim: ui.TextTrim.Cap
         color: .Some(t.ink)
-        bg: .Some(t.control)
+        bg: .Some(t.layer_02)
         border_w: HAIRLINE
-        border: .Some(t.control_rim)
+        border: .Some(t.border_base)
         radius: 6.0
+        squircle: true
         pad: ui.Insets.xy(11.0, 0.0)
-        shadow_blur: 2.0
-        shadow_dy: 1.0
-        shadow_alpha: 0.4
     })
     let tag_st = v.style(ui.Style {
         bg: .Some(t.danger_bg)
@@ -744,13 +813,17 @@ priv fn draw_writes_tab(s: AppState, mut v: ui.View<AppMsg>, t: Tok) {
         pad: ui.Insets.xy(6.0, 0.0)
     })
     let table_st = v.style(ui.Style {
-        bg: .Some(t.surface)
+        bg: .Some(t.bg_base)
         radius: 8.0
+        squircle: true
         border_w: HAIRLINE
-        border: .Some(t.edge)
+        border: .Some(t.border_base)
+        shadow_dy: 2.0
+        shadow_blur: 4.0
+        shadow_alpha: 0.30
         clip_children: true
     })
-    let header_st = v.style(ui.Style { bg: .Some(t.subtle) })
+    let header_st = v.style(ui.Style { bg: .Some(t.layer_01) })
     let row_st = v.style(ui.Style {
         hover_bg: .Some(t.hover)
         pressed_bg: .Some(t.pressed)
@@ -782,13 +855,13 @@ priv fn draw_writes_tab(s: AppState, mut v: ui.View<AppMsg>, t: Tok) {
                         chip_st,
                     )
                     v.button_box("alert_up", "+", .Hug, .Fixed { pt: 28.0 }, btn_st, .AdjustAlertGb(1i64))
-                    v.button_box("refresh", "Refresh", .Hug, .Fixed { pt: 28.0 }, btn_st, .RefreshWrites)
+                    v.button_box("refresh", "Refresh", .Hug, .Fixed { pt: 28.0 }, btn_primary_st, .RefreshWrites)
                     if s.live_polling {
                         v.text_box("live_status", "Live every 2s", .Hug, .Fixed { pt: 18.0 }, faint_st)
                     } else {
                         v.button_box("live", "Start live", .Hug, .Fixed { pt: 28.0 }, btn_st, .StartLive)
                     }
-                    v.button_box("save_history", "Save history", .Hug, .Fixed { pt: 28.0 }, btn_st, .FlushHistory)
+                    v.button_box("save_history", "Save history", .Hug, .Fixed { pt: 28.0 }, btn_primary_st, .FlushHistory)
                     if !s.status.is_empty() {
                         v.text_box("status", s.status, .Hug, .Fixed { pt: 18.0 }, faint_st)
                     }
@@ -960,7 +1033,7 @@ priv fn fit_label(mut v: ui.View<AppMsg>, text: str, max_w: f32, font: ui.Font) 
 priv fn draw_treemap_labels(tree: DirTree, cells: [TreemapCell], mut v: ui.View<AppMsg>, t: Tok) {
     let name_font: ui.Font = ui.Font.sized(12.0, ui.FACE_MEDIUM)
     let size_font: ui.Font = ui.Font.sized(12.0, ui.FACE_REGULAR)
-    let size_color: ui.Color = t.ink.with_alpha(0.72)
+    let size_color: ui.Color = t.ink.with_alpha(0.78)
     let i: u64 = 0u64
     while i < cells.len() {
         let cell: TreemapCell = cells[i]
