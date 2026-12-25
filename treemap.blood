@@ -111,16 +111,16 @@ pub fn breadcrumb_path(tree: DirTree, node_id: u64) -> Vec<BreadcrumbItem> {
     trail
 }
 
-/// Returns the OpenCode v2 dark scale color (`colors.css`) for a `StorageCategory`.
-/// Each tile keeps at least 5:1 contrast against the `0xf2f2f2` label ink.
+/// Returns a restrained OpenCode dark architectural surface tone for a `StorageCategory`.
+/// Each tile keeps at least 7:1 contrast against the `0xfafafa` label ink.
 pub fn category_color(cat: StorageCategory) -> ui.Color {
     match cat {
-        .AppSupport => ui.Color.from_rgb(0x263fa9u32, 1.0),
-        .Caches => ui.Color.from_rgb(0x723d22u32, 1.0),
-        .DevArtifacts => ui.Color.from_rgb(0x361f83u32, 1.0),
-        .SystemAndVms => ui.Color.from_rgb(0x7a1f23u32, 1.0),
-        .Media => ui.Color.from_rgb(0x196130u32, 1.0),
-        .Other => ui.Color.from_rgb(0x3a3a3au32, 1.0),
+        .DevArtifacts => ui.Color.from_rgb(0x252333u32, 1.0),
+        .AppSupport => ui.Color.from_rgb(0x1e2734u32, 1.0),
+        .Caches => ui.Color.from_rgb(0x2d251cu32, 1.0),
+        .Media => ui.Color.from_rgb(0x1c2b22u32, 1.0),
+        .SystemAndVms => ui.Color.from_rgb(0x2f2021u32, 1.0),
+        .Other => ui.Color.from_rgb(0x232325u32, 1.0),
     }
 }
 
@@ -159,10 +159,10 @@ pub fn build_treemap_tris(
             .None => false,
         }
         if hovered {
-            let rim: ui.Color = ui.Color.over_srgb(base, white, 0.55)
+            let rim: ui.Color = ui.Color.over_srgb(base, white, 0.35)
             push_solid_quad(mut out, x0, y0, x1, y1, rim, sharp)
             if x1 - x0 > 4.0 && y1 - y0 > 4.0 {
-                let fill: ui.Color = ui.Color.over_srgb(base, white, 0.10)
+                let fill: ui.Color = ui.Color.over_srgb(base, white, 0.08)
                 push_solid_quad(mut out, x0 + 1.0, y0 + 1.0, x1 - 1.0, y1 - 1.0, fill, sharp)
             }
         } else {

@@ -92,7 +92,11 @@ test "storage tab draws treemap triangles, drills into a directory on click, sel
         let _ = w.step_with(s, mut sh, text, draw_app)
         assert w.slab.shown.tris.len() > 0u64
 
-        let canvas_id = ui.key("app").child("storage_tab").child("storage_body").child("treemap_pane").child("treemap_canvas")
+        let canvas_id = ui.key("app")
+            .child("sheet_margin")
+            .child("sheet")
+            .child("storage_tab")
+            .child("treemap_canvas")
         let canvas_row: u64 = w.slab.shown.find(canvas_id) ?? 0u64
         assert w.slab.shown.find(canvas_id) is .Some(_)
         let rect = w.slab.shown.presented[canvas_row]
@@ -135,8 +139,6 @@ test "storage tab draws treemap triangles, drills into a directory on click, sel
 
         let _ = w.step_with(s, mut sh, text, draw_app)
         let largest_row = ui.key("app")
-            .child("storage_tab")
-            .child("storage_body")
             .child("sidebar")
             .child("largest_list")
             .index(0u64)
@@ -175,7 +177,7 @@ test "writes tab switches by button, flags heavy writers, clears alerts at a hig
         let text = ui.OutlineText {}
         let _ = w.step_with(s, mut sh, text, draw_app)
 
-        let tab_id = ui.key("app").child("top_bar").child("actions").child("tab_writes")
+        let tab_id = ui.key("app").child("sidebar").child("tab_writes")
         provide { FixedIoProbe(batch0) } {
             w.input_with(mut s, ui.Input.Activate { id: tab_id }, draw_app, step_app)
         }

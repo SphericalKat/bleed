@@ -19,26 +19,45 @@ MASTER = 1024
 CENTER = MASTER / 2.0
 BODY_HALF = 412.0
 BODY_EXP = 5.0
-BODY_TOP = (0x24, 0x24, 0x24)
-BODY_BOTTOM = (0x16, 0x16, 0x16)
+BASE_RGB = (0x08, 0x08, 0x08)
 
-TILE_RADIUS = 18.0
+CARD_HALF = 356.0
+CARD_RADIUS = 84.0
+CARD_RGB = (0x16, 0x16, 0x16)
+CARD_RIM_RGB = (0x2D, 0x2D, 0x2D)
+CARD_RIM_WIDTH = 3.0
+
+WELL_HALF = 336.0
+WELL_RADIUS = 30.0
+WELL_RGB = (0x08, 0x08, 0x08)
+
+TILE_RADIUS = 10.0
+ACCENT_RGB = (0xFA, 0xFA, 0xFA)
+
 SHADOW_OFFSET_Y = 18.0
 SHADOW_SIGMA = 17.0
 SHADOW_STRENGTH = 0.55
 
-# (x0, y0, x1, y1, rgb). A hand-tuned squarified layout: one hero tile,
-# two medium blocks, and smaller tiles that read as a storage treemap.
-# Colors are the OpenCode v2 dark category scales: purple-1000, blue-1000,
-# orange-1100, red-1000, green-1000, and grey-800.
+# (x0, y0, x1, y1, rgb). A hand-tuned architectural treemap: one hero tile,
+# two stacked blocks, and a calm base row. The tiles sit on the deep #080808
+# well, so the 10 px gutters read as crisp dark seams. Colors are the OpenCode
+# Rune dark category tones: purple, blue, orange, green, red, and grey.
 TILES = [
-    (188.0, 188.0, 568.0, 500.0, (0x36, 0x1F, 0x83)),
-    (586.0, 188.0, 836.0, 342.0, (0x26, 0x3F, 0xA9)),
-    (586.0, 360.0, 836.0, 500.0, (0x72, 0x3D, 0x22)),
-    (188.0, 518.0, 438.0, 836.0, (0x7A, 0x1F, 0x23)),
-    (456.0, 518.0, 670.0, 708.0, (0x19, 0x61, 0x30)),
-    (456.0, 726.0, 670.0, 836.0, (0x3A, 0x3A, 0x3A)),
-    (688.0, 518.0, 836.0, 836.0, (0x19, 0x61, 0x30)),
+    (190.0, 190.0, 510.0, 534.0, (0x25, 0x23, 0x33)),
+    (520.0, 190.0, 834.0, 382.0, (0x2D, 0x25, 0x1C)),
+    (520.0, 392.0, 834.0, 534.0, (0x1E, 0x27, 0x34)),
+    (190.0, 544.0, 420.0, 834.0, (0x1C, 0x2B, 0x22)),
+    (430.0, 544.0, 620.0, 834.0, (0x2F, 0x20, 0x21)),
+    (630.0, 544.0, 834.0, 834.0, (0x23, 0x23, 0x25)),
+]
+
+# (x, y, width, height, radius, alpha). Minimal label bars in #fafafa that
+# echo the treemap cell captions without adding noise at small sizes.
+ACCENTS = [
+    (218.0, 218.0, 78.0, 14.0, 7.0, 0.88),
+    (218.0, 242.0, 48.0, 9.0, 4.5, 0.30),
+    (548.0, 218.0, 54.0, 12.0, 6.0, 0.50),
+    (218.0, 572.0, 52.0, 11.0, 5.5, 0.42),
 ]
 
 ICONSET_NAMES = {
@@ -98,16 +117,30 @@ def render_master():
     body_span = 2.0 * BODY_HALF
     shadow_cy = CENTER + SHADOW_OFFSET_Y
 
+    card_x0 = CENTER - CARD_HALF
+    card_y0 = CENTER - CARD_HALF
+    card_x1 = CENTER + CARD_HALF
+    card_y1 = CENTER + CARD_HALF
+    well_x0 = CENTER - WELL_HALF
+    well_y0 = CENTER - WELL_HALF
+    well_x1 = CENTER + WELL_HALF
+    well_y1 = CENTER + WELL_HALF
+
+    base_r, base_g, base_b = BASE_RGB
+    card_r, card_g, card_b = CARD_RGB
+    rim_r, rim_g, rim_b = CARD_RIM_RGB
+    well_r, well_g, well_b = WELL_RGB
+    accent_r, accent_g, accent_b = ACCENT_RGB
+
     for y in range(MASTER):
         py = y + 0.5
         t_row = clamp((py - body_top_y) / body_span)
-        body_r = BODY_TOP[0] + (BODY_BOTTOM[0] - BODY_TOP[0]) * t_row
-        body_g = BODY_TOP[1] + (BODY_BOTTOM[1] - BODY_TOP[1]) * t_row
-        body_b = BODY_TOP[2] + (BODY_BOTTOM[2] - BODY_TOP[2]) * t_row
-        rim_opacity = 0.16 + (0.045 - 0.16) * t_row
+        # Faint top light on the base rim, fading toward the bottom.
+        rim_light = 0.08 + (0.02 - 0.08) * t_row
 
-        # Tiles that touch this scanline, pre-clipped to keep the inner loop light.
+        # Primitives that touch this scanline, pre-clipped to keep the loop light.
         row_tiles = [t for t in TILES if t[1] - 1.0 <= py <= t[3] + 1.0]
+        row_accents = [a for a in ACCENTS if a[1] - 1.0 <= py <= a[1] + a[3] + 1.0]
 
         for x in range(MASTER):
             px = x + 0.5
@@ -129,18 +162,39 @@ def render_master():
                 pa[index] = sa
                 continue
 
-            r = body_r
-            g = body_g
-            b = body_b
+            r = base_r
+            g = base_g
+            b = base_b
 
-            # Subtle inner rim: brightest at the top edge, fading downward.
-            if sd > -2.6:
-                w = clamp(1.0 - (-sd) / 2.6)
+            # Faint highlight on the deep base edge.
+            if sd > -3.0:
+                w = clamp(1.0 + sd / 3.0)
                 w = w * w * (3.0 - 2.0 * w)
-                ra = w * rim_opacity
-                r += (255.0 - r) * ra
-                g += (255.0 - g) * ra
-                b += (255.0 - b) * ra
+                ra = w * rim_light
+                r += (accent_r - r) * ra
+                g += (accent_g - g) * ra
+                b += (accent_b - b) * ra
+
+            # Inner card with a hairline rim.
+            sd_card = rounded_rect_sdf(px, py, card_x0, card_y0, card_x1, card_y1, CARD_RADIUS)
+            card_cov = clamp(0.5 - sd_card)
+            if card_cov > 0.0:
+                rim_cov = clamp(CARD_RIM_WIDTH + sd_card + 0.5)
+                if rim_cov > card_cov:
+                    rim_cov = card_cov
+                fill_cov = card_cov - rim_cov
+                keep = 1.0 - card_cov
+                r = r * keep + card_r * fill_cov + rim_r * rim_cov
+                g = g * keep + card_g * fill_cov + rim_g * rim_cov
+                b = b * keep + card_b * fill_cov + rim_b * rim_cov
+
+            # Deep well behind the tiles, so the gutters read as #080808 seams.
+            sd_well = rounded_rect_sdf(px, py, well_x0, well_y0, well_x1, well_y1, WELL_RADIUS)
+            well_cov = clamp(0.5 - sd_well)
+            if well_cov > 0.0:
+                r += (well_r - r) * well_cov
+                g += (well_g - g) * well_cov
+                b += (well_b - b) * well_cov
 
             for x0, y0, x1, y1, tile in row_tiles:
                 if px < x0 - 1.0 or px > x1 + 1.0:
@@ -149,15 +203,20 @@ def render_master():
                 cov = clamp(0.5 - sd_tile)
                 if cov <= 0.0:
                     continue
-                # Barely-there vertical lift keeps the tiles crisp but not flat.
-                tt = clamp((py - y0) / (y1 - y0))
-                lift = 0.05 * (1.0 - tt)
-                tr = tile[0] + (255.0 - tile[0]) * lift
-                tg = tile[1] + (255.0 - tile[1]) * lift
-                tb = tile[2] + (255.0 - tile[2]) * lift
-                r += (tr - r) * cov
-                g += (tg - g) * cov
-                b += (tb - b) * cov
+                r += (tile[0] - r) * cov
+                g += (tile[1] - g) * cov
+                b += (tile[2] - b) * cov
+
+            for ax, ay, aw, ah, ar, alpha in row_accents:
+                if px < ax - 1.0 or px > ax + aw + 1.0:
+                    continue
+                sd_bar = rounded_rect_sdf(px, py, ax, ay, ax + aw, ay + ah, ar)
+                cov = clamp(0.5 - sd_bar) * alpha
+                if cov <= 0.0:
+                    continue
+                r += (accent_r - r) * cov
+                g += (accent_g - g) * cov
+                b += (accent_b - b) * cov
 
             pr[index] = r * cb
             pg[index] = g * cb
