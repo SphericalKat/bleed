@@ -6,6 +6,8 @@ The map is drawn on the GPU with Metal and updates while Bleed watches disk writ
 
 Bleed is read-only. It never deletes or changes your files.
 
+![Bleed storage treemap](docs/screenshot.png)
+
 ## Install
 
 1. Download `Bleed-0.1.0-macos-arm64.dmg` from [Releases](https://github.com/SphericalKat/bleed/releases).
